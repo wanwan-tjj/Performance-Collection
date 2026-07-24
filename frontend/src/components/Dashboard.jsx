@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Cpu, Gauge, HardDrive, Thermometer, Battery, Wifi, Activity, TrendingUp, TrendingDown, Minus, Zap, Square, Smartphone, AlertTriangle, Monitor } from 'lucide-react';
+import { Cpu, Gauge, HardDrive, Thermometer, Battery, Wifi, Activity, TrendingUp, TrendingDown, Minus, Zap, Smartphone, AlertTriangle, Monitor } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import './Dashboard.css';
 
@@ -43,7 +43,7 @@ function MiniChart({ data, dataKey, color, height = 80 }) {
   );
 }
 
-export default function Dashboard({ currentData, isCollecting, sessionId, deviceInfo, isMonitoring, setIsMonitoring, monitorPackageName, setMonitorPackageName }) {
+export default function Dashboard({ currentData, isCollecting, sessionId, deviceInfo, isMonitoring, setIsMonitoring, packageName, setPackageName, lastDataTime }) {
   const [history, setHistory] = useState([]);
   const [devices, setDevices] = useState([]);
   const [selectedDevice, setSelectedDevice] = useState('');
@@ -52,34 +52,19 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
   const MAX_HISTORY = 60;
   const initialLoadRef = useRef(true);
   const autoStartTimerRef = useRef(null);
+  const monitoredPackageRef = useRef('');  // 追踪当前正在监控的包名
+  const [dataStatus, setDataStatus] = useState('idle'); // 'idle' | 'waiting' | 'flowing' | 'stale'
 
   useEffect(() => {
     loadDevices();
-    syncStatus();
   }, []);
 
-  const syncStatus = async () => {
-    try {
-      const res = await fetch('/api/collect/status');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data.isCollecting) {
-        setIsMonitoring(true);
-        if (data.packageName) {
-          setMonitorPackageName(data.packageName);
-          localStorage.setItem('dashboard_packageName', data.packageName);
-        }
-      }
-    } catch {}
-  };
-
-  // 包名变化时同步到 localStorage
+  // 包名变化时同步到 App 层状态（localStorage 由 App.jsx 统一处理）
   const handlePackageNameChange = (value) => {
-    setMonitorPackageName(value);
-    localStorage.setItem('dashboard_packageName', value);
+    setPackageName(value);
   };
 
-  // 自动开始监控：当用户输入包名时，延迟 600ms 自动启动
+  // 自动控制监控：输入包名→自动开始 / 清空→自动停止 / 改包名→停旧启新
   useEffect(() => {
     if (initialLoadRef.current) {
       initialLoadRef.current = false;
@@ -88,17 +73,40 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
     if (autoStartTimerRef.current) {
       clearTimeout(autoStartTimerRef.current);
     }
-    if (monitorPackageName.trim() && !isMonitoring && !isCollecting) {
+
+    const pkg = packageName.trim();
+
+    // 空包名 → 自动停止（Dashboard 自己的监控模式）
+    if (!pkg && isMonitoring && !isCollecting) {
+      stopMonitor();
+      monitoredPackageRef.current = '';
+      return;
+    }
+
+    // 空包名或 LiveMonitor 采集中 → 不启动监控
+    if (!pkg || isCollecting) return;
+
+    // 正在监控中但包名变了 → 停止旧的（停止后 isMonitoring 变 false，本 effect 重跑进入下方 auto-start）
+    if (isMonitoring && pkg !== monitoredPackageRef.current) {
+      stopMonitor();
+      monitoredPackageRef.current = '';
+      return;
+    }
+
+    // 未在监控 → 自动开始（防抖 600ms）
+    if (!isMonitoring) {
       autoStartTimerRef.current = setTimeout(() => {
+        monitoredPackageRef.current = pkg;
         startMonitor();
       }, 600);
     }
+
     return () => {
       if (autoStartTimerRef.current) {
         clearTimeout(autoStartTimerRef.current);
       }
     };
-  }, [monitorPackageName]);
+  }, [packageName, isMonitoring, isCollecting]);
 
   // 从采集页面或监控页面收到数据时更新历史
   useEffect(() => {
@@ -126,6 +134,24 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
     if (!isCollecting && !isMonitoring) setHistory([]);
   }, [isCollecting, isMonitoring]);
 
+  // 数据流入状态检测（每秒检查一次）
+  useEffect(() => {
+    if (!isMonitoring && !isCollecting) {
+      setDataStatus('idle');
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!lastDataTime) {
+        setDataStatus('waiting');
+      } else if (Date.now() - lastDataTime > 3000) {
+        setDataStatus('stale');
+      } else {
+        setDataStatus('flowing');
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isMonitoring, isCollecting, lastDataTime]);
+
   const loadDevices = async () => {
     try {
       const res = await fetch('/api/adb/devices');
@@ -139,7 +165,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
   };
 
   const startMonitor = async () => {
-    if (!monitorPackageName.trim()) {
+    if (!packageName.trim()) {
       setError('请输入游戏包名');
       return;
     }
@@ -151,7 +177,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          packageName: monitorPackageName.trim(),
+          packageName: packageName.trim(),
           deviceId: selectedDevice || undefined,
           intervalMs: 1000,
         }),
@@ -195,10 +221,9 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
             <label className="control-label">游戏包名</label>
             <input
               className="cyber-input"
-              value={monitorPackageName}
+              value={packageName}
               onChange={e => handlePackageNameChange(e.target.value)}
               placeholder="例如: com.tencent.tmgp.sgame"
-              disabled={isMonitoring || isCollecting}
             />
           </div>
 
@@ -225,9 +250,18 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
 
           <div className="control-group control-actions">
             {isMonitoring ? (
-              <button className="cyber-button danger" onClick={stopMonitor}>
-                <Square size={16} /> 停止监控
-              </button>
+              <>
+                <span className="monitor-status-active">
+                  <span className="monitor-pulse-inline" /> 监控中
+                </span>
+                {dataStatus !== 'idle' && (
+                  <span className={`data-status ${dataStatus}`}>
+                    <span className="data-status-dot" />
+                    {dataStatus === 'flowing' ? '数据收集中' :
+                     dataStatus === 'stale' ? '数据中断' : '等待数据...'}
+                  </span>
+                )}
+              </>
             ) : isCollecting ? (
               <span className="monitor-hint">采集进行中，数据来自实时采集页面</span>
             ) : (

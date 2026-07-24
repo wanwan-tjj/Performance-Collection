@@ -19,15 +19,16 @@ function AppContent() {
   const [sessionId, setSessionId] = useState(null);
   const [deviceInfo, setDeviceInfo] = useState(null);
   const [currentData, setCurrentData] = useState(null);
+  const [lastDataTime, setLastDataTime] = useState(null);
   const [adbStatus, setAdbStatus] = useState({ available: false, checking: true });
-  // 包名跨页面记忆（localStorage）
-  const [monitorPackageName, setMonitorPackageName] = useState(() => localStorage.getItem('dashboard_packageName') || '');
-  const [livePackageName, setLivePackageName] = useState(() => localStorage.getItem('live_packageName') || '');
+  // 包名全局同步（localStorage）
+  const [packageName, setPackageName] = useState(() => localStorage.getItem('packageName') || '');
 
   useEffect(() => {
     checkADB();
     socket.on('performance-data', (payload) => {
       setCurrentData(payload.data);
+      setLastDataTime(Date.now());
     });
     socket.on('collection-stopped', () => {
       setIsCollecting(false);
@@ -39,6 +40,11 @@ function AppContent() {
       socket.off('collection-stopped');
     };
   }, []);
+
+  // 包名变更时持久化到 localStorage
+  useEffect(() => {
+    localStorage.setItem('packageName', packageName);
+  }, [packageName]);
 
   const checkADB = async () => {
     try {
@@ -142,8 +148,9 @@ function AppContent() {
                   setIsMonitoring={setIsMonitoring}
                   sessionId={sessionId}
                   deviceInfo={deviceInfo}
-                  monitorPackageName={monitorPackageName}
-                  setMonitorPackageName={setMonitorPackageName}
+                  packageName={packageName}
+                  setPackageName={setPackageName}
+                  lastDataTime={lastDataTime}
                 />
               }
             />
@@ -158,8 +165,9 @@ function AppContent() {
                   setIsCollecting={setIsCollecting}
                   setDeviceInfo={setDeviceInfo}
                   socket={socket}
-                  packageName={livePackageName}
-                  setPackageName={setLivePackageName}
+                  packageName={packageName}
+                  setPackageName={setPackageName}
+                  lastDataTime={lastDataTime}
                 />
               }
             />

@@ -7,6 +7,7 @@ class ADBCollector {
     this.isCollecting = false;
     this.packageName = '';
     this.deviceId = '';           // 指定设备序列号，空串表示自动选择唯一设备
+    this.sessionId = '';          // 会话ID：'monitor'=监控模式, UUID=采集模式, ''=无会话
     this.interval = null;
     this.intervalMs = 1000;
     this.dataCallback = null;
@@ -44,7 +45,7 @@ class ADBCollector {
 
   async listDevices() {
     try {
-      const { stdout } = await execAsync('adb devices');
+      const { stdout } = await execAsync('adb devices', { timeout: 5000 });
       const lines = stdout.split('\n').slice(1).filter(l => l.trim());
       const devices = [];
       for (const line of lines) {
@@ -97,7 +98,7 @@ class ADBCollector {
   }
 
   async getDeviceInfo() {
-    try {
+    const tryGetInfo = async () => {
       const [model, android, brand, sdk] = await Promise.all([
         this._adbShell('getprop ro.product.model'),
         this._adbShell('getprop ro.build.version.release'),
@@ -110,19 +111,41 @@ class ADBCollector {
         brand: brand.trim(),
         sdkVersion: sdk.trim(),
       };
+    };
+
+    try {
+      return await tryGetInfo();
     } catch {
+      // 如果指定设备（deviceId）不可达，回退到自动选择设备
+      if (this.deviceId) {
+        const savedId = this.deviceId;
+        this.deviceId = '';
+        try {
+          return await tryGetInfo();
+        } catch {
+          return null;
+        } finally {
+          this.deviceId = savedId;
+        }
+      }
       return null;
     }
   }
 
   async _adbShell(cmd) {
-    const { stdout } = await execAsync(this._adb(`shell ${cmd}`));
+    const { stdout } = await execAsync(this._adb(`shell ${cmd}`), {
+      maxBuffer: 2 * 1024 * 1024,
+      timeout: 5000,  // 5秒超时，防止子进程累积
+    });
     return stdout;
   }
 
   async _adbShellNoError(cmd) {
     try {
-      const { stdout } = await execAsync(this._adb(`shell ${cmd}`));
+      const { stdout } = await execAsync(this._adb(`shell ${cmd}`), {
+        maxBuffer: 2 * 1024 * 1024,
+        timeout: 5000,
+      });
       return stdout;
     } catch {
       return '';
@@ -192,98 +215,91 @@ class ADBCollector {
     }
 
     try {
-      // 收集所有 FPS 方法的 promise
-      const methods = [];
+      // === 分层串行执行 FPS 方法（控制并发，防止 ADB daemon 过载）===
 
-      // 方法 1: SurfaceFlinger --latency-clear（最高精度，需缓存 surface）
-      methods.push(this._collectFPSFromSurfaceFlingerClear());
-
-      // 方法 2: SurfaceFlinger --latency（多 surface 尝试）
-      methods.push(this._collectFPSFromSurfaceFlinger());
-
-      // 方法 3: SurfaceFlinger 全量解析（隔次执行，降低开销）
-      if (this._collectCount % 2 === 0) {
-        methods.push(this._collectFPSFromSurfaceFlingerFull());
-      }
-
-      // 方法 4-6: gfxinfo 系列（Unity 游戏跳过）
-      if (!this._gfxinfoUseless && !this._isUnityGame) {
-        methods.push(this._collectFPSFromGfxInfoFramestats());
-        methods.push(this._collectFPSFromTotalFrames());
-        methods.push(this._collectFPSFromGfxInfoStats());
-      }
-
-      // 方法 7: dumpsys window
-      methods.push(this._collectFPSFromDumpsysWindow());
-
-      // 方法 8: dumpsys activity
-      methods.push(this._collectFPSFromActivity());
-
-      // 方法 9: GPU 帧计数器（root 设备）
-      if (this._deviceCapabilities?.deviceRooted) {
-        methods.push(this._collectFPSFromGPUCounter());
-      }
-
-      // 并行执行所有方法
-      const results = await Promise.allSettled(methods);
-
-      // 按优先级选择第一个有效结果
-      // 优先级: SF-Clear > SF > SF-Full > framestats > total > stats > window > activity > GPU
       const priorityOrder = [
         'sf-clear', 'sf', 'sf-full', 'framestats', 'totalframes',
         'stats', 'window', 'activity', 'gpu-counter',
       ];
 
-      // 收集所有结果并标记方法名
-      const allResults = [];
-      let resultIdx = 0;
-      const methodNames = [];
-      // 先构建方法名列表
-      methodNames.push('sf-clear');   // 方法 1
-      methodNames.push('sf');         // 方法 2
-      if (this._collectCount % 2 === 0) methodNames.push('sf-full'); // 方法 3
-      if (!this._gfxinfoUseless && !this._isUnityGame) {
-        methodNames.push('framestats');
-        methodNames.push('totalframes');
-        methodNames.push('stats');
-      }
-      methodNames.push('window');
-      methodNames.push('activity');
-      if (this._deviceCapabilities?.deviceRooted) methodNames.push('gpu-counter');
-
-      for (const r of results) {
-        const method = methodNames[resultIdx] || 'unknown';
-        resultIdx++;
-        if (r.status === 'fulfilled' && r.value && r.value.fps > 0) {
-          allResults.push({ ...r.value, _fpsMethod: method });
-        }
-      }
-
-      // 按优先级排序
-      for (const priority of priorityOrder) {
-        const match = allResults.find(r => r._fpsMethod === priority);
-        if (match) {
-          this._lastFpsValue = match;
-          this._fpsNullCount = 0;
-
-          // 检测 gfxinfo 无效：如果 SF 方法成功但 gfxinfo 都失败，标记 gfxinfo 无用
-          if ((priority === 'sf-clear' || priority === 'sf' || priority === 'sf-full')
-              && !this._gfxinfoUseless && !this._isUnityGame) {
-            const gfxResults = allResults.filter(r =>
-              ['framestats', 'totalframes', 'stats'].includes(r._fpsMethod)
-            );
-            if (gfxResults.length === 0) {
-              this._gfxinfoFailCount++;
-              if (this._gfxinfoFailCount >= 3) {
-                this._gfxinfoUseless = true;
-                console.log('[gfxinfo已跳过] 连续3次gfxinfo方法无数据，Unity/游戏引擎渲染，后续将跳过');
-              }
-            } else {
-              this._gfxinfoFailCount = 0;
-            }
+      // 辅助函数：从一批结果中按优先级取最佳值
+      const pickBest = (settledResults, names) => {
+        const valid = [];
+        for (let i = 0; i < names.length; i++) {
+          const r = settledResults[i];
+          if (r && r.status === 'fulfilled' && r.value && r.value.fps > 0) {
+            valid.push({ ...r.value, _fpsMethod: names[i] });
           }
+        }
+        for (const p of priorityOrder) {
+          const match = valid.find(v => v._fpsMethod === p);
+          if (match) return match;
+        }
+        return null;
+      };
 
-          return match;
+      // Tier 1: 最优先方法（sf-clear + sf，仅 2 个并发）
+      const tier1Names = ['sf-clear', 'sf'];
+      const tier1Methods = [
+        this._collectFPSFromSurfaceFlingerClear(),
+        this._collectFPSFromSurfaceFlinger(),
+      ];
+      const tier1Results = await Promise.allSettled(tier1Methods);
+      let best = pickBest(tier1Results, tier1Names);
+
+      // 每 2 次采集加入 sf-full
+      if (!best && this._collectCount % 2 === 0) {
+        const sfFullResult = await Promise.allSettled([this._collectFPSFromSurfaceFlingerFull()]);
+        const sfFullBest = pickBest(sfFullResult, ['sf-full']);
+        if (sfFullBest) best = sfFullBest;
+      }
+
+      // Tier 2: gfxinfo + window（3-4 个并发，仅当 SF 方法失败且 gfxinfo 未禁用时）
+      if (!best && !this._gfxinfoUseless) {
+        const tier2Names = ['framestats', 'totalframes', 'stats', 'window'];
+        const tier2Methods = [
+          this._collectFPSFromGfxInfoFramestats(),
+          this._collectFPSFromTotalFrames(),
+          this._collectFPSFromGfxInfoStats(),
+          this._collectFPSFromDumpsysWindow(),
+        ];
+        const tier2Results = await Promise.allSettled(tier2Methods);
+        best = pickBest(tier2Results, tier2Names);
+      } else if (!best) {
+        // gfxinfo 已禁用，只试 window
+        const wResult = await Promise.allSettled([this._collectFPSFromDumpsysWindow()]);
+        best = pickBest(wResult, ['window']);
+      }
+
+      // Tier 3: 最终兜底（activity + GPU counter）
+      if (!best) {
+        const tier3Names = [];
+        const tier3Methods = [];
+        tier3Names.push('activity');
+        tier3Methods.push(this._collectFPSFromActivity());
+        if (this._deviceCapabilities?.deviceRooted) {
+          tier3Names.push('gpu-counter');
+          tier3Methods.push(this._collectFPSFromGPUCounter());
+        }
+        const tier3Results = await Promise.allSettled(tier3Methods);
+        best = pickBest(tier3Results, tier3Names);
+      }
+
+      // 找到了有效结果
+      if (best) {
+        this._lastFpsValue = best;
+        this._fpsNullCount = 0;
+
+        // 检测 gfxinfo 无效（SF 成功 + gfxinfo 无数据 → 标记禁用）
+        if ((best._fpsMethod === 'sf-clear' || best._fpsMethod === 'sf' || best._fpsMethod === 'sf-full')
+            && !this._gfxinfoUseless) {
+          this._gfxinfoFailCount++;
+          if (this._gfxinfoFailCount >= 3) {
+            this._gfxinfoUseless = true;
+            console.log('[gfxinfo已跳过] 连续3次SF成功但gfxinfo无数据，后续将跳过gfxinfo方法');
+          }
+        } else {
+          this._gfxinfoFailCount = 0;
         }
       }
 
@@ -293,19 +309,9 @@ class ADBCollector {
         return { ...this._lastFpsValue, _fpsMethod: 'cached' };
       }
 
-      // 诊断日志（每 10 次输出一次）
-      if (this._collectCount % 10 === 1) {
-        const statuses = [];
-        for (let i = 0; i < results.length; i++) {
-          const r = results[i];
-          const method = methodNames[i] || '?';
-          if (r.status === 'fulfilled' && r.value) {
-            statuses.push(`${method}:${r.value.fps || 0}`);
-          } else {
-            statuses.push(`${method}:null`);
-          }
-        }
-        console.log(`[FPS诊断 #${this._collectCount}] ${statuses.join(' | ')} | nullCount=${this._fpsNullCount} | isUnity=${this._isUnityGame} | gfxSkip=${this._gfxinfoUseless}`);
+      // 诊断日志（每 20 次输出一次，减少控制台噪音）
+      if (this._collectCount % 20 === 1) {
+        console.log(`[FPS诊断 #${this._collectCount}] 无数据 | nullCount=${this._fpsNullCount} | isUnity=${this._isUnityGame} | gfxSkip=${this._gfxinfoUseless}`);
       }
 
       return { fps: 0, avgFrameTime: 0, maxFrameTime: 0, totalFrames: 0, jankFrames: 0, jankRate: 0, percentile95: 0, percentile99: 0, _fpsMethod: 'none' };
@@ -1618,6 +1624,8 @@ class ADBCollector {
   stopCollecting() {
     this.isCollecting = false;
     this.packageName = '';
+    this.deviceId = '';           // 清除设备指定，避免设备切换后使用失效的序列号
+    this.sessionId = '';          // 清除会话标识
     this._lastTotalFrames = 0;
     this._lastFpsTimestamp = 0;
     this._lastGfxStats = null;
@@ -1653,6 +1661,7 @@ class ADBCollector {
       packageName: this.packageName,
       deviceId: this.deviceId,
       intervalMs: this.intervalMs,
+      sessionId: this.sessionId,
     };
   }
 }

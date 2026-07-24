@@ -80,7 +80,7 @@ function formatTime(s) {
   return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
 }
 
-export default function LiveMonitor({ currentData, isCollecting, sessionId, setSessionId, setIsCollecting, setDeviceInfo, socket, packageName, setPackageName }) {
+export default function LiveMonitor({ currentData, isCollecting, sessionId, setSessionId, setIsCollecting, setDeviceInfo, socket, packageName, setPackageName, lastDataTime }) {
   const [intervalMs, setIntervalMs] = useState(1000);
   const [history, setHistory] = useState([]);
   const [elapsed, setElapsed] = useState(0);
@@ -91,6 +91,7 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
   const [durationPreset, setDurationPreset] = useState(0);       // 预设时长索引
   const [customDuration, setCustomDuration] = useState('');       // 自定义时长(秒)
   const [remaining, setRemaining] = useState(0);                  // 倒计时
+  const [dataStatus, setDataStatus] = useState('idle');           // 'idle' | 'waiting' | 'flowing' | 'stale'
   const timerRef = useRef(null);
   const countdownRef = useRef(null);
   const MAX_POINTS = 120;
@@ -117,12 +118,12 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
       const res = await fetch('/api/collect/status');
       if (!res.ok) return;
       const data = await res.json();
-      if (data.isCollecting) {
+      // 只在采集会话（非监控模式）时才恢复状态
+      if (data.isCollecting && data.sessionId && data.sessionId !== 'monitor') {
         setIsCollecting(true);
-        setSessionId(data.sessionId || '');
+        setSessionId(data.sessionId);
         if (data.packageName) {
           setPackageName(data.packageName);
-          localStorage.setItem('live_packageName', data.packageName);
         }
         setIntervalMs(data.intervalMs || 1000);
       }
@@ -149,6 +150,31 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
       });
     }
   }, [currentData]);
+
+  // 自动停止采集：当用户清空包名时自动停止
+  useEffect(() => {
+    if (!packageName.trim() && isCollecting) {
+      stopCollection();
+    }
+  }, [packageName, isCollecting]);
+
+  // 数据流入状态检测（每秒检查一次）
+  useEffect(() => {
+    if (!isCollecting) {
+      setDataStatus('idle');
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!lastDataTime) {
+        setDataStatus('waiting');
+      } else if (Date.now() - lastDataTime > 3000) {
+        setDataStatus('stale');
+      } else {
+        setDataStatus('flowing');
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isCollecting, lastDataTime]);
 
   useEffect(() => {
     if (isCollecting) {
@@ -258,10 +284,8 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
               value={packageName}
               onChange={e => {
                 setPackageName(e.target.value);
-                localStorage.setItem('live_packageName', e.target.value);
               }}
               placeholder="例如: com.tencent.tmgp.sgame"
-              disabled={isCollecting}
             />
           </div>
           <div className="control-group">
@@ -340,9 +364,18 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
                 <Play size={16} /> 开始采集
               </button>
             ) : (
-              <button className="cyber-button danger" onClick={stopCollection}>
-                <Square size={16} /> 停止采集
-              </button>
+              <>
+                <button className="cyber-button danger" onClick={stopCollection}>
+                  <Square size={16} /> 停止采集
+                </button>
+                {dataStatus !== 'idle' && (
+                  <span className={`data-status ${dataStatus}`}>
+                    <span className="data-status-dot" />
+                    {dataStatus === 'flowing' ? '数据收集中' :
+                     dataStatus === 'stale' ? '数据中断' : '等待数据...'}
+                  </span>
+                )}
+              </>
             )}
           </div>
         </div>

@@ -79,6 +79,13 @@ app.post('/api/monitor/start', async (req, res) => {
 
   const deviceInfo = await collector.getDeviceInfo();
 
+  // 如果已有任务在运行，先停止再启动（无缝切换包名）
+  if (collector.isCollecting) {
+    collector.stopCollecting();
+  }
+
+  collector.sessionId = 'monitor';  // 标记为监控模式（非采集会话）
+
   const started = collector.startCollecting(packageName, (data) => {
     io.emit('performance-data', { sessionId: 'monitor', data });
   }, intervalMs, 0); // durationMs=0 表示不限时
@@ -115,6 +122,13 @@ app.post('/api/collect/start', async (req, res) => {
 
   const deviceInfo = await collector.getDeviceInfo();
   const sessionId = uuidv4().slice(0, 8);
+
+  // 如果已有任务在运行，先停止再启动（无缝切换包名）
+  if (collector.isCollecting) {
+    collector.stopCollecting();
+  }
+
+  collector.sessionId = sessionId;  // 标记为采集会话
 
   reportGen.createSession(sessionId, {
     packageName,
