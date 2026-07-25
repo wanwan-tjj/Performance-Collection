@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Cpu, Gauge, HardDrive, Thermometer, Battery, Wifi, Activity, TrendingUp, TrendingDown, Minus, Zap, Smartphone, AlertTriangle, Monitor } from 'lucide-react';
+import { Cpu, Gauge, HardDrive, Thermometer, Battery, Wifi, Activity, TrendingUp, TrendingDown, Minus, Zap, Smartphone, AlertTriangle, Monitor, Timer } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import './Dashboard.css';
 
@@ -43,16 +43,30 @@ function MiniChart({ data, dataKey, color, height = 80 }) {
   );
 }
 
-export default function Dashboard({ currentData, isCollecting, sessionId, deviceInfo, isMonitoring, setIsMonitoring, packageName, setPackageName, lastDataTime }) {
+const DURATION_PRESETS = [
+  { label: '无限', value: 0 },
+  { label: '30秒', value: 30 },
+  { label: '1分钟', value: 60 },
+  { label: '3分钟', value: 180 },
+  { label: '5分钟', value: 300 },
+  { label: '10分钟', value: 600 },
+  { label: '30分钟', value: 1800 },
+  { label: '自定义', value: -1 },
+];
+
+export default function Dashboard({ currentData, isCollecting, setIsCollecting, sessionId, setSessionId, deviceInfo, packageName, setPackageName, lastDataTime }) {
   const [history, setHistory] = useState([]);
   const [devices, setDevices] = useState([]);
   const [selectedDevice, setSelectedDevice] = useState('');
   const [deviceInfoLocal, setDeviceInfoLocal] = useState(null);
   const [error, setError] = useState('');
+  const [record, setRecord] = useState(false);           // 是否记录数据
+  const [durationPreset, setDurationPreset] = useState(0); // 采集时长预设
+  const [customDuration, setCustomDuration] = useState(''); // 自定义时长(秒)
   const MAX_HISTORY = 60;
   const initialLoadRef = useRef(true);
   const autoStartTimerRef = useRef(null);
-  const monitoredPackageRef = useRef('');  // 追踪当前正在监控的包名
+  const collectedPackageRef = useRef('');  // 追踪当前正在采集的包名
   const [dataStatus, setDataStatus] = useState('idle'); // 'idle' | 'waiting' | 'flowing' | 'stale'
 
   useEffect(() => {
@@ -64,7 +78,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
     setPackageName(value);
   };
 
-  // 自动控制监控：输入包名→自动开始 / 清空→自动停止 / 改包名→停旧启新
+  // 自动控制采集：输入包名→自动开始 / 清空→自动停止 / 改包名→停旧启新
   useEffect(() => {
     if (initialLoadRef.current) {
       initialLoadRef.current = false;
@@ -76,28 +90,28 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
 
     const pkg = packageName.trim();
 
-    // 空包名 → 自动停止（Dashboard 自己的监控模式）
-    if (!pkg && isMonitoring && !isCollecting) {
-      stopMonitor();
-      monitoredPackageRef.current = '';
+    // 空包名 → 自动停止
+    if (!pkg && isCollecting) {
+      stopCollection();
+      collectedPackageRef.current = '';
       return;
     }
 
-    // 空包名或 LiveMonitor 采集中 → 不启动监控
-    if (!pkg || isCollecting) return;
+    // 空包名 → 不启动
+    if (!pkg) return;
 
-    // 正在监控中但包名变了 → 停止旧的（停止后 isMonitoring 变 false，本 effect 重跑进入下方 auto-start）
-    if (isMonitoring && pkg !== monitoredPackageRef.current) {
-      stopMonitor();
-      monitoredPackageRef.current = '';
+    // 正在采集但包名变了 → 停止旧的（停止后 isCollecting 变 false，本 effect 重跑进入下方 auto-start）
+    if (isCollecting && pkg !== collectedPackageRef.current) {
+      stopCollection();
+      collectedPackageRef.current = '';
       return;
     }
 
-    // 未在监控 → 自动开始（防抖 600ms）
-    if (!isMonitoring) {
+    // 未在采集 → 自动开始（防抖 600ms）
+    if (!isCollecting) {
       autoStartTimerRef.current = setTimeout(() => {
-        monitoredPackageRef.current = pkg;
-        startMonitor();
+        collectedPackageRef.current = pkg;
+        startCollection();
       }, 600);
     }
 
@@ -106,7 +120,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
         clearTimeout(autoStartTimerRef.current);
       }
     };
-  }, [packageName, isMonitoring, isCollecting]);
+  }, [packageName, isCollecting]);
 
   // 从采集页面或监控页面收到数据时更新历史
   useEffect(() => {
@@ -129,14 +143,14 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
     }
   }, [currentData]);
 
-  // 停止采集/监控时清空历史
+  // 停止采集时清空历史
   useEffect(() => {
-    if (!isCollecting && !isMonitoring) setHistory([]);
-  }, [isCollecting, isMonitoring]);
+    if (!isCollecting) setHistory([]);
+  }, [isCollecting]);
 
   // 数据流入状态检测（每秒检查一次）
   useEffect(() => {
-    if (!isMonitoring && !isCollecting) {
+    if (!isCollecting) {
       setDataStatus('idle');
       return;
     }
@@ -150,7 +164,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [isMonitoring, isCollecting, lastDataTime]);
+  }, [isCollecting, lastDataTime]);
 
   const loadDevices = async () => {
     try {
@@ -164,7 +178,12 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
     }
   };
 
-  const startMonitor = async () => {
+  const getDurationSeconds = () => {
+    if (durationPreset === -1) return parseInt(customDuration) || 0;
+    return DURATION_PRESETS.find(p => p.value === durationPreset)?.value || 0;
+  };
+
+  const startCollection = async () => {
     if (!packageName.trim()) {
       setError('请输入游戏包名');
       return;
@@ -172,14 +191,19 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
     setError('');
     setHistory([]);
 
+    const dur = getDurationSeconds();
+    const durationMs = dur > 0 ? dur * 1000 : 0;
+
     try {
-      const res = await fetch('/api/monitor/start', {
+      const res = await fetch('/api/collect/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           packageName: packageName.trim(),
           deviceId: selectedDevice || undefined,
           intervalMs: 1000,
+          durationMs,
+          record,
         }),
       });
       if (!res.ok) {
@@ -192,21 +216,22 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
         return;
       }
       if (data.deviceInfo) setDeviceInfoLocal(data.deviceInfo);
-      setIsMonitoring(true);
+      setSessionId(data.sessionId);
+      setIsCollecting(true);
     } catch (err) {
-      setError(err.message || '启动监控失败，请检查后端服务');
+      setError(err.message || '启动采集失败，请检查后端服务');
     }
   };
 
-  const stopMonitor = async () => {
+  const stopCollection = async () => {
     try {
-      await fetch('/api/monitor/stop', { method: 'POST' });
+      await fetch('/api/collect/stop', { method: 'POST' });
     } catch {}
-    setIsMonitoring(false);
+    setIsCollecting(false);
   };
 
   const showDeviceSelect = devices.length > 1;
-  const isActive = isCollecting || isMonitoring;
+  const isActive = isCollecting;
 
   const d = currentData;
   const fps = d?.fps?.fps || 0;
@@ -236,7 +261,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
                 className="cyber-input"
                 value={selectedDevice}
                 onChange={e => setSelectedDevice(e.target.value)}
-                disabled={isMonitoring || isCollecting}
+                disabled={isCollecting}
               >
                 <option value="">自动选择</option>
                 {devices.map(dev => (
@@ -248,11 +273,56 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
             </div>
           )}
 
+          <div className="control-group">
+            <label className="control-label">
+              <Timer size={12} /> 采集时长
+            </label>
+            <select
+              className="cyber-input"
+              value={durationPreset}
+              onChange={e => setDurationPreset(Number(e.target.value))}
+              disabled={isCollecting}
+            >
+              {DURATION_PRESETS.map(p => (
+                <option key={p.value} value={p.value}>{p.label}</option>
+              ))}
+            </select>
+          </div>
+
+          {durationPreset === -1 && (
+            <div className="control-group">
+              <label className="control-label">自定义(秒)</label>
+              <input
+                className="cyber-input"
+                type="number"
+                min={1}
+                value={customDuration}
+                onChange={e => setCustomDuration(e.target.value)}
+                placeholder="秒数"
+                disabled={isCollecting}
+                style={{ width: 100 }}
+              />
+            </div>
+          )}
+
+          <div className="control-group">
+            <label className="control-label">记录数据</label>
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={record}
+                onChange={e => setRecord(e.target.checked)}
+                disabled={isCollecting}
+              />
+              <span className="toggle-slider" />
+            </label>
+          </div>
+
           <div className="control-group control-actions">
-            {isMonitoring ? (
+            {isCollecting ? (
               <>
                 <span className="monitor-status-active">
-                  <span className="monitor-pulse-inline" /> 监控中
+                  <span className="monitor-pulse-inline" /> 采集中
                 </span>
                 {dataStatus !== 'idle' && (
                   <span className={`data-status ${dataStatus}`}>
@@ -262,10 +332,8 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
                   </span>
                 )}
               </>
-            ) : isCollecting ? (
-              <span className="monitor-hint">采集进行中，数据来自实时采集页面</span>
             ) : (
-              <span className="monitor-hint">输入包名自动开始监控</span>
+              <span className="monitor-hint">输入包名自动开始采集</span>
             )}
           </div>
         </div>
@@ -282,7 +350,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
             {isActive && (
               <div className="device-info-item">
                 <div className="monitor-pulse" />
-                <span>{isMonitoring ? '监控中' : '采集中'} | {history.length} 个数据点</span>
+                <span>采集中 | {history.length} 个数据点</span>
               </div>
             )}
           </div>
@@ -303,7 +371,7 @@ export default function Dashboard({ currentData, isCollecting, sessionId, device
             <Activity size={24} color="#00f0ff" />
             <div>
               <h3>系统就绪</h3>
-              <p>输入游戏包名即可自动开始监控，或前往"实时采集"页面进行完整数据采集</p>
+              <p>输入游戏包名即可自动开始采集，或前往"实时采集"页面进行完整数据采集</p>
             </div>
           </div>
         </div>

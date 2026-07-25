@@ -118,10 +118,9 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
       const res = await fetch('/api/collect/status');
       if (!res.ok) return;
       const data = await res.json();
-      // 只在采集会话（非监控模式）时才恢复状态
-      if (data.isCollecting && data.sessionId && data.sessionId !== 'monitor') {
+      // 恢复采集状态
+      if (data.isCollecting) {
         setIsCollecting(true);
-        setSessionId(data.sessionId);
         if (data.packageName) {
           setPackageName(data.packageName);
         }
@@ -240,6 +239,7 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
           deviceId: selectedDevice || undefined,
           intervalMs,
           durationMs,
+          record: true,
         }),
       });
       if (!res.ok) {

@@ -7,8 +7,9 @@ class ADBCollector {
     this.isCollecting = false;
     this.packageName = '';
     this.deviceId = '';           // 指定设备序列号，空串表示自动选择唯一设备
-    this.sessionId = '';          // 会话ID：'monitor'=监控模式, UUID=采集模式, ''=无会话
     this.interval = null;
+    this._nextTimer = null;        // setTimeout 定时器（替代 setInterval 的链式调度）
+    this._collecting = false;      // 并发保护：防止采集周期重叠
     this.intervalMs = 1000;
     this.dataCallback = null;
     this._onStopped = null;           // 停止时的回调
@@ -17,13 +18,18 @@ class ADBCollector {
     this._fpsNullCount = 0;           // 连续无 FPS 计数
     this._collectCount = 0;           // 采集次数（用于诊断日志节流）
     this._isUnityGame = false;        // 是否检测到 Unity 游戏
-    this._gfxinfoUseless = false;     // gfxinfo 系列方法是否已标记为无用
-    this._gfxinfoFailCount = 0;       // gfxinfo 连续失败计数
     this._lastSfSurface = '';         // 上次成功匹配的 SurfaceFlinger surface 名称
     this._lastGPUFrames = 0;          // GPU 计数器上次帧数
     this._lastGPUFramesTime = 0;      // GPU 计数器上次时间
     this._lastActivityFrames = 0;     // activity 帧计数上次值
     this._lastActivityTime = 0;       // activity 帧计数上次时间
+
+    // === FPS 方法自适应选择 ===
+    this._fpsDiscoveryPhase = true;      // 探测阶段标记
+    this._fpsDiscoveryRound = 0;         // 探测轮次计数
+    this._fpsMethodStates = {};          // 每个方法状态：'unknown'|'active'|'disabled'
+    this._fpsMethodFailCounts = {};      // 每个方法连续失败次数
+    this._fpsDiscoveryResults = {};      // 探测期结果累积
   }
 
   // 拼接 adb 命令，自动带 -s 指定设备
@@ -36,10 +42,18 @@ class ADBCollector {
 
   async checkADB() {
     try {
-      const { stdout } = await execAsync('adb version');
+      const { stdout } = await execAsync('adb version', { timeout: 8000 });
       return { available: true, version: stdout.split('\n')[0].trim() };
-    } catch {
-      return { available: false, error: 'ADB未安装或未添加到PATH' };
+    } catch (err) {
+      let error = 'ADB未安装或未添加到PATH';
+      if (err.killed) {
+        error = 'ADB 服务响应超时（8秒），请检查 ADB 进程是否正常';
+      } else if (err.code === 'ENOENT') {
+        error = 'ADB未安装或未添加到PATH';
+      } else {
+        error = `ADB 检测失败: ${err.message}`;
+      }
+      return { available: false, error };
     }
   }
 
@@ -67,7 +81,7 @@ class ADBCollector {
   // 无线连接设备
   async connectWireless(ip, port = 5555) {
     try {
-      const { stdout } = await execAsync(`adb connect ${ip}:${port}`);
+      const { stdout } = await execAsync(`adb connect ${ip}:${port}`, { timeout: 10000 });
       const trimmed = stdout.trim();
       if (trimmed.includes('connected') || trimmed.includes('already connected')) {
         this.deviceId = `${ip}:${port}`;
@@ -75,20 +89,20 @@ class ADBCollector {
       }
       return { success: false, message: trimmed };
     } catch (err) {
-      return { success: false, message: err.message };
+      return { success: false, message: err.killed ? 'ADB 连接超时（10秒）' : err.message };
     }
   }
 
   // 断开无线连接
   async disconnectWireless(ip, port = 5555) {
     try {
-      const { stdout } = await execAsync(`adb disconnect ${ip}:${port}`);
+      const { stdout } = await execAsync(`adb disconnect ${ip}:${port}`, { timeout: 10000 });
       if (this.deviceId === `${ip}:${port}`) {
         this.deviceId = '';
       }
       return { success: true, message: stdout.trim() };
     } catch (err) {
-      return { success: false, message: err.message };
+      return { success: false, message: err.killed ? 'ADB 断开超时（10秒）' : err.message };
     }
   }
 
@@ -135,7 +149,7 @@ class ADBCollector {
   async _adbShell(cmd) {
     const { stdout } = await execAsync(this._adb(`shell ${cmd}`), {
       maxBuffer: 2 * 1024 * 1024,
-      timeout: 5000,  // 5秒超时，防止子进程累积
+      timeout: 3000,  // 3秒超时，防止子进程累积
     });
     return stdout;
   }
@@ -206,6 +220,200 @@ class ADBCollector {
     }
   }
 
+  // 初始化 FPS 方法状态（每次 startCollecting 时调用）
+  _initFPSMethodStates() {
+    const allMethods = ['sf-clear', 'sf', 'sf-full', 'framestats', 'totalframes', 'stats', 'window', 'activity', 'gpu-counter'];
+
+    for (const m of allMethods) {
+      this._fpsMethodStates[m] = 'unknown';
+      this._fpsMethodFailCounts[m] = 0;
+    }
+
+    // 硬性排除：无 root 时 gpu-counter 直接禁用
+    if (!this._deviceCapabilities?.deviceRooted) {
+      this._fpsMethodStates['gpu-counter'] = 'disabled';
+    }
+
+    this._fpsDiscoveryPhase = true;
+    this._fpsDiscoveryRound = 0;
+    this._fpsDiscoveryResults = {};
+
+    console.log('[FPS方法发现] 初始化，进入探测阶段');
+  }
+
+  // 探测阶段：运行一轮所有 unknown 方法
+  async _runDiscoveryRound() {
+    this._fpsDiscoveryRound++;
+    const DISCOVERY_ROUNDS = 3;
+    console.log(`[FPS方法发现] 探测轮次 ${this._fpsDiscoveryRound}/${DISCOVERY_ROUNDS}`);
+
+    const methodMap = {
+      'sf-clear': () => this._collectFPSFromSurfaceFlingerClear(),
+      'sf':       () => this._collectFPSFromSurfaceFlinger(),
+      'sf-full':  () => this._collectFPSFromSurfaceFlingerFull(),
+      'framestats': () => this._collectFPSFromGfxInfoFramestats(),
+      'totalframes': () => this._collectFPSFromTotalFrames(),
+      'stats':    () => this._collectFPSFromGfxInfoStats(),
+      'window':   () => this._collectFPSFromDumpsysWindow(),
+      'activity': () => this._collectFPSFromActivity(),
+      'gpu-counter': () => this._collectFPSFromGPUCounter(),
+    };
+
+    const unknownMethods = Object.keys(methodMap).filter(
+      m => this._fpsMethodStates[m] === 'unknown'
+    );
+
+    if (unknownMethods.length === 0) {
+      this._fpsDiscoveryPhase = false;
+      console.log('[FPS方法发现] 所有方法状态已确定，提前结束探测');
+      return this._collectFPSNormal();
+    }
+
+    const PRIORITY_ORDER = [
+      'sf-clear', 'sf', 'sf-full', 'framestats', 'totalframes',
+      'stats', 'window', 'activity', 'gpu-counter',
+    ];
+
+    // 顺序执行 unknown 方法，找到第一个有效值即停止（减少 ADB 并发压力）
+    const results = [];
+    for (const name of PRIORITY_ORDER) {
+      if (this._fpsMethodStates[name] !== 'unknown') continue;
+      try {
+        const result = await methodMap[name]();
+        results.push({ name, result });
+        if (result && result.fps > 0 && result.fps <= 120) break; // 找到有效值，提前退出
+      } catch {
+        results.push({ name, result: null });
+      }
+    }
+
+    for (const { name, result } of results) {
+      if (!this._fpsDiscoveryResults[name]) {
+        this._fpsDiscoveryResults[name] = { valid: 0, total: 0 };
+      }
+      this._fpsDiscoveryResults[name].total++;
+      if (result && result.fps > 0 && result.fps <= 120) {
+        this._fpsDiscoveryResults[name].valid++;
+      }
+    }
+
+    if (this._fpsDiscoveryRound >= DISCOVERY_ROUNDS) {
+      this._finalizeDiscovery();
+      this._fpsDiscoveryPhase = false;
+    }
+
+    return this._pickBestFromDiscovery(results);
+  }
+
+  // 探测结束：根据累计结果标记每个方法的状态
+  _finalizeDiscovery() {
+    const counts = { active: 0, disabled: 0 };
+
+    for (const [name, stats] of Object.entries(this._fpsDiscoveryResults)) {
+      if (stats.valid > 0) {
+        this._fpsMethodStates[name] = 'active';
+        counts.active++;
+      } else {
+        this._fpsMethodStates[name] = 'disabled';
+        counts.disabled++;
+      }
+    }
+
+    for (const [name, state] of Object.entries(this._fpsMethodStates)) {
+      if (state === 'unknown') {
+        this._fpsMethodStates[name] = 'disabled';
+        counts.disabled++;
+      }
+    }
+
+    const activeList = Object.entries(this._fpsMethodStates)
+      .filter(([, s]) => s === 'active').map(([n]) => n).join(', ') || '(无)';
+    console.log(`[FPS方法发现] 探测完成 → active=${counts.active}, disabled=${counts.disabled}`);
+    console.log(`[FPS方法发现] active: ${activeList}`);
+  }
+
+  // 从探测结果中按优先级取最佳值
+  _pickBestFromDiscovery(results) {
+    const PRIORITY_ORDER = [
+      'sf-clear', 'sf', 'sf-full', 'framestats', 'totalframes',
+      'stats', 'window', 'activity', 'gpu-counter',
+    ];
+
+    const valid = results
+      .filter(r => r.result && r.result.fps > 0 && r.result.fps <= 120)
+      .map(r => ({ ...r.result, _fpsMethod: r.name }));
+
+    for (const p of PRIORITY_ORDER) {
+      const match = valid.find(v => v._fpsMethod === p);
+      if (match) return match;
+    }
+
+    return null;
+  }
+
+  // 稳定阶段：仅调用 active 方法
+  async _collectFPSNormal() {
+    const PRIORITY_ORDER = [
+      'sf-clear', 'sf', 'sf-full', 'framestats', 'totalframes',
+      'stats', 'window', 'activity', 'gpu-counter',
+    ];
+    const DISABLE_THRESHOLD = 3;
+
+    const activeMethods = Object.entries(this._fpsMethodStates)
+      .filter(([, state]) => state === 'active')
+      .map(([name]) => name);
+
+    if (activeMethods.length === 0) {
+      console.log('[FPS] 无可用方法，返回空值');
+      return null;
+    }
+
+    const methodMap = {
+      'sf-clear': () => this._collectFPSFromSurfaceFlingerClear(),
+      'sf':       () => this._collectFPSFromSurfaceFlinger(),
+      'sf-full':  () => this._collectFPSFromSurfaceFlingerFull(),
+      'framestats': () => this._collectFPSFromGfxInfoFramestats(),
+      'totalframes': () => this._collectFPSFromTotalFrames(),
+      'stats':    () => this._collectFPSFromGfxInfoStats(),
+      'window':   () => this._collectFPSFromDumpsysWindow(),
+      'activity': () => this._collectFPSFromActivity(),
+      'gpu-counter': () => this._collectFPSFromGPUCounter(),
+    };
+
+    const sortedActive = PRIORITY_ORDER.filter(m => activeMethods.includes(m));
+
+    // 顺序执行 active 方法，找到第一个有效值即停止（减少 ADB 并发）
+    const results = [];
+    for (const name of sortedActive) {
+      try {
+        const result = await methodMap[name]();
+        results.push({ name, result });
+        if (result && result.fps > 0 && result.fps <= 120) break; // 找到有效值，提前退出
+      } catch {
+        results.push({ name, result: null });
+      }
+    }
+
+    for (const { name, result } of results) {
+      if (result && result.fps > 0 && result.fps <= 120) {
+        this._fpsMethodFailCounts[name] = 0;
+      } else {
+        this._fpsMethodFailCounts[name] = (this._fpsMethodFailCounts[name] || 0) + 1;
+        if (this._fpsMethodFailCounts[name] >= DISABLE_THRESHOLD) {
+          this._fpsMethodStates[name] = 'disabled';
+          console.log(`[FPS动态降级] ${name} 连续${DISABLE_THRESHOLD}次失败，已禁用`);
+        }
+      }
+    }
+
+    for (const p of PRIORITY_ORDER) {
+      const match = results.find(r => r.name === p && r.result && r.result.fps > 0);
+      if (match) return { ...match.result, _fpsMethod: match.name };
+    }
+
+    return null;
+  }
+
   async _collectFPS() {
     this._collectCount++;
 
@@ -215,106 +423,42 @@ class ADBCollector {
     }
 
     try {
-      // === 分层串行执行 FPS 方法（控制并发，防止 ADB daemon 过载）===
+      let best;
 
-      const priorityOrder = [
-        'sf-clear', 'sf', 'sf-full', 'framestats', 'totalframes',
-        'stats', 'window', 'activity', 'gpu-counter',
-      ];
-
-      // 辅助函数：从一批结果中按优先级取最佳值
-      const pickBest = (settledResults, names) => {
-        const valid = [];
-        for (let i = 0; i < names.length; i++) {
-          const r = settledResults[i];
-          if (r && r.status === 'fulfilled' && r.value && r.value.fps > 0) {
-            valid.push({ ...r.value, _fpsMethod: names[i] });
-          }
-        }
-        for (const p of priorityOrder) {
-          const match = valid.find(v => v._fpsMethod === p);
-          if (match) return match;
-        }
-        return null;
-      };
-
-      // Tier 1: 最优先方法（sf-clear + sf，仅 2 个并发）
-      const tier1Names = ['sf-clear', 'sf'];
-      const tier1Methods = [
-        this._collectFPSFromSurfaceFlingerClear(),
-        this._collectFPSFromSurfaceFlinger(),
-      ];
-      const tier1Results = await Promise.allSettled(tier1Methods);
-      let best = pickBest(tier1Results, tier1Names);
-
-      // 每 2 次采集加入 sf-full
-      if (!best && this._collectCount % 2 === 0) {
-        const sfFullResult = await Promise.allSettled([this._collectFPSFromSurfaceFlingerFull()]);
-        const sfFullBest = pickBest(sfFullResult, ['sf-full']);
-        if (sfFullBest) best = sfFullBest;
-      }
-
-      // Tier 2: gfxinfo + window（3-4 个并发，仅当 SF 方法失败且 gfxinfo 未禁用时）
-      if (!best && !this._gfxinfoUseless) {
-        const tier2Names = ['framestats', 'totalframes', 'stats', 'window'];
-        const tier2Methods = [
-          this._collectFPSFromGfxInfoFramestats(),
-          this._collectFPSFromTotalFrames(),
-          this._collectFPSFromGfxInfoStats(),
-          this._collectFPSFromDumpsysWindow(),
-        ];
-        const tier2Results = await Promise.allSettled(tier2Methods);
-        best = pickBest(tier2Results, tier2Names);
-      } else if (!best) {
-        // gfxinfo 已禁用，只试 window
-        const wResult = await Promise.allSettled([this._collectFPSFromDumpsysWindow()]);
-        best = pickBest(wResult, ['window']);
-      }
-
-      // Tier 3: 最终兜底（activity + GPU counter）
-      if (!best) {
-        const tier3Names = [];
-        const tier3Methods = [];
-        tier3Names.push('activity');
-        tier3Methods.push(this._collectFPSFromActivity());
-        if (this._deviceCapabilities?.deviceRooted) {
-          tier3Names.push('gpu-counter');
-          tier3Methods.push(this._collectFPSFromGPUCounter());
-        }
-        const tier3Results = await Promise.allSettled(tier3Methods);
-        best = pickBest(tier3Results, tier3Names);
+      if (this._fpsDiscoveryPhase) {
+        // === 探测阶段：运行所有方法 ===
+        best = await this._runDiscoveryRound();
+      } else {
+        // === 稳定阶段：仅运行 active 方法 ===
+        best = await this._collectFPSNormal();
       }
 
       // 找到了有效结果
       if (best) {
         this._lastFpsValue = best;
         this._fpsNullCount = 0;
-
-        // 检测 gfxinfo 无效（SF 成功 + gfxinfo 无数据 → 标记禁用）
-        if ((best._fpsMethod === 'sf-clear' || best._fpsMethod === 'sf' || best._fpsMethod === 'sf-full')
-            && !this._gfxinfoUseless) {
-          this._gfxinfoFailCount++;
-          if (this._gfxinfoFailCount >= 3) {
-            this._gfxinfoUseless = true;
-            console.log('[gfxinfo已跳过] 连续3次SF成功但gfxinfo无数据，后续将跳过gfxinfo方法');
-          }
-        } else {
-          this._gfxinfoFailCount = 0;
-        }
       }
 
       // 所有方法都返回 null/fps=0，使用缓存兜底（最多 3 次）
-      this._fpsNullCount++;
-      if (this._lastFpsValue && this._fpsNullCount <= 3) {
-        return { ...this._lastFpsValue, _fpsMethod: 'cached' };
+      if (!best) {
+        this._fpsNullCount++;
+        if (this._lastFpsValue && this._fpsNullCount <= 3) {
+          return { ...this._lastFpsValue, _fpsMethod: 'cached' };
+        }
+
+        // 诊断日志（每 20 次输出一次）
+        if (this._collectCount % 20 === 1) {
+          const activeList = Object.entries(this._fpsMethodStates)
+            .filter(([, s]) => s === 'active').map(([n]) => n).join(',');
+          const disabledList = Object.entries(this._fpsMethodStates)
+            .filter(([, s]) => s === 'disabled').map(([n]) => n).join(',');
+          console.log(`[FPS诊断 #${this._collectCount}] 无数据 | nullCount=${this._fpsNullCount} | active=[${activeList}] | disabled=[${disabledList}]`);
+        }
+
+        return { fps: 0, avgFrameTime: 0, maxFrameTime: 0, totalFrames: 0, jankFrames: 0, jankRate: 0, percentile95: 0, percentile99: 0, _fpsMethod: 'none' };
       }
 
-      // 诊断日志（每 20 次输出一次，减少控制台噪音）
-      if (this._collectCount % 20 === 1) {
-        console.log(`[FPS诊断 #${this._collectCount}] 无数据 | nullCount=${this._fpsNullCount} | isUnity=${this._isUnityGame} | gfxSkip=${this._gfxinfoUseless}`);
-      }
-
-      return { fps: 0, avgFrameTime: 0, maxFrameTime: 0, totalFrames: 0, jankFrames: 0, jankRate: 0, percentile95: 0, percentile99: 0, _fpsMethod: 'none' };
+      return best;
     } catch {
       this._fpsNullCount++;
       if (this._lastFpsValue && this._fpsNullCount <= 3) {
@@ -1351,36 +1495,44 @@ class ADBCollector {
     }
   }
 
-  // 尝试匹配特定类型的 thermal_zone 并读取温度
+  // 尝试匹配特定类型的 thermal_zone 并读取温度（批量读取优化版）
   async _readThermalZoneByType(types) {
     try {
-      // 遍历 thermal_zone，找到 type 匹配的 zone
-      const indices = [];
-      for (const type of types) {
-        try {
-          const { stdout: grepOut } = await execAsync(
-            this._adb(`shell "grep -rl \\"${type}\\" /sys/class/thermal/thermal_zone*/type 2>/dev/null"`)
-          );
-          if (grepOut.trim()) {
-            grepOut.trim().split('\n').forEach(line => {
-              const match = line.match(/thermal_zone(\d+)/);
-              if (match) indices.push(parseInt(match[1]));
-            });
+      const lowerTypes = types.map(t => t.toLowerCase());
+
+      // 一次性读取所有 zone 的 type 和 temp（2 次 ADB 调用）
+      const { stdout: typesOut } = await execAsync(
+        this._adb('shell "for f in /sys/class/thermal/thermal_zone*/type 2>/dev/null; do echo -n \\"$f= \\"; cat \\"$f\\" 2>/dev/null; done"')
+      );
+      const { stdout: tempsOut } = await execAsync(
+        this._adb('shell "for f in /sys/class/thermal/thermal_zone*/temp 2>/dev/null; do echo -n \\"$f= \\"; cat \\"$f\\" 2>/dev/null; done"')
+      );
+
+      // 解析 type，找到匹配的 zone 索引
+      const typeLines = typesOut.split('\n').filter(l => l.includes('='));
+      const matchedIndices = new Set();
+      for (const line of typeLines) {
+        const match = line.match(/thermal_zone(\d+)\/type=\s*(.+)/);
+        if (match) {
+          const idx = parseInt(match[1]);
+          const typeVal = match[2].trim().toLowerCase();
+          if (lowerTypes.some(t => typeVal.includes(t))) {
+            matchedIndices.add(idx);
           }
-        } catch { /* 忽略 */ }
+        }
       }
 
-      if (indices.length === 0) return 0;
+      if (matchedIndices.size === 0) return 0;
 
+      // 解析 temp，读取匹配 zone 的温度
+      const tempLines = tempsOut.split('\n').filter(l => l.includes('='));
       const temps = [];
-      for (const idx of [...new Set(indices)]) {
-        try {
-          const { stdout } = await execAsync(
-            this._adb(`shell "cat /sys/class/thermal/thermal_zone${idx}/temp 2>/dev/null"`)
-          );
-          const val = parseInt(stdout.trim()) / 1000;
+      for (const line of tempLines) {
+        const match = line.match(/thermal_zone(\d+)\/temp=\s*(\d+)/);
+        if (match && matchedIndices.has(parseInt(match[1]))) {
+          const val = parseInt(match[2]) / 1000;
           if (val > 0 && val < 150) temps.push(val);
-        } catch { /* 忽略 */ }
+        }
       }
 
       if (temps.length > 0) {
@@ -1596,9 +1748,11 @@ class ADBCollector {
 
     // 启动时检测设备能力
     this._collectDeviceCapabilities();
+    // 启动 FPS 方法发现
+    this._initFPSMethodStates();
 
     this._runCollection();
-    this.interval = setInterval(() => this._runCollection(), intervalMs);
+    this._scheduleNext();
 
     // 定时自动停止
     if (durationMs > 0) {
@@ -1610,22 +1764,38 @@ class ADBCollector {
   }
 
   async _runCollection() {
-    if (!this.isCollecting) return;
+    if (!this.isCollecting || this._collecting) return false;
+    this._collecting = true;
     try {
       const data = await this.collectOnce();
-      if (this.dataCallback) {
+      if (this.dataCallback && this.isCollecting) {
         this.dataCallback(data);
       }
     } catch (err) {
       console.error('采集错误:', err.message);
+    } finally {
+      this._collecting = false;
     }
+    return true;
+  }
+
+  // 链式调度：上一个采集周期结束后，延迟剩余时间再启动下一个
+  _scheduleNext(delay) {
+    if (!this.isCollecting) return;
+    const actualDelay = delay ?? this.intervalMs;
+    this._nextTimer = setTimeout(async () => {
+      const startTime = Date.now();
+      await this._runCollection();
+      const elapsed = Date.now() - startTime;
+      const remaining = Math.max(100, this.intervalMs - elapsed);
+      this._scheduleNext(remaining);
+    }, actualDelay);
   }
 
   stopCollecting() {
     this.isCollecting = false;
     this.packageName = '';
     this.deviceId = '';           // 清除设备指定，避免设备切换后使用失效的序列号
-    this.sessionId = '';          // 清除会话标识
     this._lastTotalFrames = 0;
     this._lastFpsTimestamp = 0;
     this._lastGfxStats = null;
@@ -1634,16 +1804,26 @@ class ADBCollector {
     this._lastFpsValue = null;
     this._fpsNullCount = 0;
     this._isUnityGame = false;
-    this._gfxinfoUseless = false;
-    this._gfxinfoFailCount = 0;
     this._lastSfSurface = '';
     this._lastGPUFrames = 0;
     this._lastGPUFramesTime = 0;
     this._lastActivityFrames = 0;
     this._lastActivityTime = 0;
+
+    // 重置 FPS 方法自适应选择状态
+    this._fpsDiscoveryPhase = true;
+    this._fpsDiscoveryRound = 0;
+    this._fpsMethodStates = {};
+    this._fpsMethodFailCounts = {};
+    this._fpsDiscoveryResults = {};
+
     if (this.interval) {
       clearInterval(this.interval);
       this.interval = null;
+    }
+    if (this._nextTimer) {
+      clearTimeout(this._nextTimer);
+      this._nextTimer = null;
     }
     if (this._stopTimer) {
       clearTimeout(this._stopTimer);
@@ -1661,8 +1841,19 @@ class ADBCollector {
       packageName: this.packageName,
       deviceId: this.deviceId,
       intervalMs: this.intervalMs,
-      sessionId: this.sessionId,
     };
+  }
+
+  // 重启 ADB 服务器（kill-server + start-server）
+  async restartADBServer() {
+    try {
+      await execAsync('adb kill-server', { timeout: 5000 });
+      await new Promise(r => setTimeout(r, 1000));
+      const { stdout } = await execAsync('adb start-server', { timeout: 10000 });
+      return { success: true, message: 'ADB 服务器已重启', detail: stdout.trim() };
+    } catch (err) {
+      return { success: false, message: 'ADB 服务器重启失败', detail: err.message };
+    }
   }
 }
 

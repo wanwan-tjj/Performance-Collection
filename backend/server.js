@@ -2,6 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
+const fs = require('fs');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const ADBCollector = require('./adb-collector');
@@ -59,6 +60,16 @@ app.post('/api/adb/disconnect', async (req, res) => {
   res.json(result);
 });
 
+// 重启 ADB 服务器
+app.post('/api/adb/restart-server', async (req, res) => {
+  try {
+    const result = await collector.restartADBServer();
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 设置当前使用的设备
 app.post('/api/adb/select-device', (req, res) => {
   const { deviceId } = req.body;
@@ -66,51 +77,9 @@ app.post('/api/adb/select-device', (req, res) => {
   res.json({ success: true, deviceId });
 });
 
-// ============ 监控模式（不保存数据，仅实时展示）============
-app.post('/api/monitor/start', async (req, res) => {
-  const { packageName, deviceId, intervalMs = 1000 } = req.body;
-  if (!packageName) {
-    return res.status(400).json({ error: '请提供应用包名' });
-  }
-
-  if (deviceId) {
-    collector.setDevice(deviceId);
-  }
-
-  const deviceInfo = await collector.getDeviceInfo();
-
-  // 如果已有任务在运行，先停止再启动（无缝切换包名）
-  if (collector.isCollecting) {
-    collector.stopCollecting();
-  }
-
-  collector.sessionId = 'monitor';  // 标记为监控模式（非采集会话）
-
-  const started = collector.startCollecting(packageName, (data) => {
-    io.emit('performance-data', { sessionId: 'monitor', data });
-  }, intervalMs, 0); // durationMs=0 表示不限时
-
-  if (!started) {
-    return res.status(409).json({ error: '已有采集/监控任务在运行，请先停止' });
-  }
-
-  // 设置停止回调：监控停止时通知前端
-  collector._onStopped = () => {
-    io.emit('collection-stopped');
-  };
-
-  res.json({ status: 'monitoring', deviceInfo });
-});
-
-app.post('/api/monitor/stop', (req, res) => {
-  collector.stopCollecting();
-  io.emit('collection-stopped');
-  res.json({ status: 'stopped' });
-});
-
-// 开始采集
+// ============ 统一采集端点（record 参数控制是否记录数据）============
 app.post('/api/collect/start', async (req, res) => {
-  const { packageName, deviceId, intervalMs = 1000, durationMs = 0 } = req.body;
+  const { packageName, deviceId, intervalMs = 1000, durationMs = 0, record = true } = req.body;
   if (!packageName) {
     return res.status(400).json({ error: '请提供应用包名' });
   }
@@ -128,22 +97,25 @@ app.post('/api/collect/start', async (req, res) => {
     collector.stopCollecting();
   }
 
-  collector.sessionId = sessionId;  // 标记为采集会话
-
-  reportGen.createSession(sessionId, {
-    packageName,
-    deviceModel: deviceInfo?.model || '未知',
-    deviceBrand: deviceInfo?.brand || '未知',
-    androidVersion: deviceInfo?.androidVersion || '未知',
-  });
+  // 仅在 record=true 时创建报告会话
+  if (record) {
+    reportGen.createSession(sessionId, {
+      packageName,
+      deviceModel: deviceInfo?.model || '未知',
+      deviceBrand: deviceInfo?.brand || '未知',
+      androidVersion: deviceInfo?.androidVersion || '未知',
+    });
+  }
 
   const started = collector.startCollecting(packageName, (data) => {
-    reportGen.addData(sessionId, data);
+    if (record) {
+      reportGen.addData(sessionId, data);
+    }
     io.emit('performance-data', { sessionId, data });
   }, intervalMs, durationMs);
 
   if (!started) {
-    return res.status(409).json({ error: '已有采集/监控任务在运行，请先停止' });
+    return res.status(409).json({ error: '已有采集任务在运行，请先停止' });
   }
 
   // 设置停止回调：定时器到期或手动停止时通知前端
@@ -151,7 +123,7 @@ app.post('/api/collect/start', async (req, res) => {
     io.emit('collection-stopped');
   };
 
-  res.json({ sessionId, deviceInfo, status: 'started', durationMs });
+  res.json({ sessionId, deviceInfo, status: 'started', durationMs, record });
 });
 
 // 停止采集
@@ -221,10 +193,31 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3001;
+
+// 启动日志
+const LOG_DIR = path.join(__dirname, 'logs');
+if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+
+const startupLog = (msg) => {
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  console.log(line);
+  try { fs.appendFileSync(path.join(LOG_DIR, 'server.log'), line + '\n'); } catch {}
+};
+
+startupLog('后端服务启动中...');
+
 server.listen(PORT, () => {
-  console.log(`\n========================================`);
-  console.log(`  游戏性能采集工具后端服务已启动`);
-  console.log(`  地址: http://localhost:${PORT}`);
-  console.log(`  WebSocket: ws://localhost:${PORT}`);
-  console.log(`========================================\n`);
+  startupLog(`服务已启动，端口: ${PORT}`);
+  startupLog(`HTTP: http://localhost:${PORT}`);
+  startupLog(`WebSocket: ws://localhost:${PORT}`);
+}).on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    startupLog(`[FATAL] 端口 ${PORT} 已被占用，请先关闭占用该端口的进程`);
+    startupLog(`[FATAL] 可运行 stop.bat 清理残留进程`);
+  } else if (err.code === 'EACCES') {
+    startupLog(`[FATAL] 无权监听端口 ${PORT}，请以管理员权限运行`);
+  } else {
+    startupLog(`[FATAL] 服务启动失败: ${err.message}`);
+  }
+  process.exit(1);
 });
