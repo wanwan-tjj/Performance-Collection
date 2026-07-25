@@ -9,8 +9,7 @@ Performance Collection/
 ├── README.md
 ├── setup.bat                         # 一键环境安装脚本
 ├── start.bat                         # 一键启动服务脚本
-├── backend_start.bat                 # 后端启动包装脚本
-├── frontend_start.bat                # 前端启动包装脚本
+├── stop.bat                          # 一键停止所有服务
 ├── backend/                          # Node.js 后端
 │   ├── package.json
 │   ├── server.js                     # Express + Socket.IO 服务入口
@@ -24,16 +23,15 @@ Performance Collection/
     ├── index.html
     └── src/
         ├── main.jsx                  # 应用入口
-        ├── App.jsx                   # 根组件（路由 + 布局）
+        ├── App.jsx                   # 根组件（路由 + 布局 + 侧边栏设备管理）
         ├── App.css                   # 布局样式
         ├── styles/
         │   └── global.css            # 全局主题 & 通用组件样式
         └── components/
-            ├── Dashboard.jsx/.css    # 首页仪表盘
+            ├── Dashboard.jsx/.css    # 首页仪表盘（含采集时长、记录开关）
             ├── LiveMonitor.jsx/.css  # 实时采集页（HUD 可视化）
             ├── DataCharts.jsx/.css   # 历史数据图表分析
-            ├── ReportGenerator.jsx/.css  # 测试报告生成
-            └── DeviceManager.jsx/.css    # 设备连接管理
+            └── ReportGenerator.jsx/.css  # 测试报告生成
 ```
 
 ## 快速开始
@@ -41,6 +39,8 @@ Performance Collection/
 ### 一键启动（推荐）
 
 双击 `start.bat`，自动启动后端和前端，打开浏览器。
+
+停止服务：在 `start.bat` 窗口中输入 `stop` 回车，或直接双击 `stop.bat`。
 
 ### 手动启动
 
@@ -84,31 +84,33 @@ npx vite
 3. 在"设备管理"页面输入设备 IP 和端口号（默认 5555，可自定义），点击连接
 4. 连接成功后设备列表会显示"无线"标签
 
-### 2. 两种工作模式
+### 2. 采集性能数据
 
-系统提供两种独立的性能采集模式，**包名输入框全局同步**（在任一页面输入，另一页面自动同步）：
+系统提供**统一的采集模式**，通过 `record` 开关控制是否保存数据用于报告导出：
 
-| 模式 | 页面 | 启动方式 | 停止方式 | 特点 |
-|------|------|---------|---------|------|
-| **监控模式** | 监控面板 (Dashboard) | 输入包名 → 600ms 后自动开始 | 清空包名即停止 | 实时展示，不保存数据 |
-| **采集模式** | 实时采集 (LiveMonitor) | 手动点击「开始采集」 | 点击「停止采集」或清空包名 | 计时采集，数据保存用于报告导出 |
+| 页面 | 启动方式 | 停止方式 | 特点 |
+|------|---------|---------|------|
+| **监控面板** (Dashboard) | 输入包名 → 600ms 后自动开始 | 清空包名即停止 | 实时展示，可切换记录开关 |
+| **实时采集** (LiveMonitor) | 手动点击「开始采集」 | 点击「停止采集」或清空包名 | 计时采集，始终记录数据 |
 
-> 两种模式共享同一个 ADB 采集器，同时只能运行一个。监控中切换到采集页面会自动显示"采集进行中"提示。
+> 两种入口共享同一个 ADB 采集器，同时只能运行一个。包名输入框全局同步。
 
-### 3. 监控模式（Dashboard）
+### 3. 监控面板（Dashboard）
 
 轻量级实时监控，适合快速查看游戏性能：
 
 1. 进入"监控面板"页面
 2. 输入游戏包名（如 `com.tencent.tmgp.sgame`）
 3. 等待 600ms，监控**自动开始**，实时指标卡片和图表开始更新
-4. **清空包名输入框**即可自动停止监控
-5. 监控中修改包名会自动切换（停旧的、启新的），无需手动停止
-6. 页面会显示**数据流入状态指示器**：🟢数据收集中 / 🔴数据中断 / 🟡等待数据
+4. 选择**采集时长**：无限 / 30秒 / 1分钟 / 3分钟 / 5分钟 / 10分钟 / 30分钟 / 自定义
+5. 打开**记录数据**开关，采集数据将保存用于报告导出
+6. **清空包名输入框**即可自动停止采集
+7. 修改包名会自动切换（停旧的、启新的），无需手动停止
+8. 页面显示**数据流入状态指示器**：数据收集中 / 数据中断 / 等待数据
 
-### 4. 采集模式（LiveMonitor）
+### 4. 实时采集（LiveMonitor）
 
-完整数据采集，支持计时、保存和报告导出：
+完整数据采集，支持计时和报告导出：
 
 1. 进入"实时采集"页面
 2. 输入游戏包名（与监控面板自动同步）
@@ -129,19 +131,27 @@ npx vite
 
 ### FPS（帧率）
 
-采用 **分层串行采集策略**，按优先级依次尝试，控制 ADB 并发防止 daemon 过载：
+采用**自适应方法发现**策略，分为两个阶段：
 
-| 层级 | 方法 | 并发数 | 说明 |
-|------|------|--------|------|
-| Tier 1 | SurfaceFlinger --latency-clear + --latency | 2 | 最高精度，优先执行 |
-| Tier 2 | gfxinfo framestats + total + stats + dumpsys window | 4 | SF 失败时启用；连续 3 次无数据自动禁用 |
-| Tier 3 | dumpsys activity + GPU 计数器 | 2 | 最终兜底 |
+**探测阶段（3 轮）：**
+并行测试所有 FPS 采集方法，累计成功率，自动筛选出当前设备可用的方法：
 
-**智能降级机制：**
-- gfxinfo 系列不再预判性跳过，改为**实际尝试**：SF 连续 3 次成功但 gfxinfo 无数据时，自动标记 gfxinfo 为无用，后续跳过以节省 ADB 资源
-- Unity/SurfaceView 游戏仍会检测，但不影响 gfxinfo 尝试
-- ADB 命令统一 5 秒超时保护，防止子进程累积
-- 无数据时使用上次有效值缓存兜底（最多 3 次）
+| 方法 | 说明 |
+|------|------|
+| `sf-clear` | SurfaceFlinger --latency-clear 清空缓冲区后读取实时帧（最高精度） |
+| `sf` | SurfaceFlinger --latency 多级 surface 匹配 |
+| `sf-full` | dumpsys SurfaceFlinger 全量解析 presentTime |
+| `framestats` | dumpsys gfxinfo framestats 帧时间解析 |
+| `totalframes` | gfxinfo 总帧数差值法（Unity/Unreal 游戏适用） |
+| `stats` | gfxinfo 统计摘要差值法 |
+| `window` | dumpsys window 帧统计 |
+| `activity` | dumpsys activity 帧信息 |
+| `gpu-counter` | GPU 帧计数器（root 设备） |
+
+**稳定阶段：**
+探测完成后，仅使用活跃方法按优先级采集，连续 3 次失败自动降级禁用。
+
+**智能缓存：** 无数据时使用上次有效值兜底（最多 3 次），确保数据连续性。
 
 **Android 16 兼容**：适配 `dumpsys SurfaceFlinger --list` 返回的 `RequestedLayerState{...}` 新格式，正确解析层名以获取帧数据。
 
