@@ -12,8 +12,23 @@ echo ============================================
 echo.
 
 :: ============================================
+:: Check Python
+:: ============================================
+echo [Check] Python...
+where python >nul 2>&1
+if %errorlevel% neq 0 (
+    echo   [ERROR] Python is not installed or not in PATH
+    echo   Please run setup.bat first or install manually
+    echo   https://www.python.org/downloads/
+    pause
+    exit /b 1
+)
+for /f "tokens=*" %%i in ('python --version 2^>^&1') do echo   [OK] %%i
+
+:: ============================================
 :: Check Node.js
 :: ============================================
+echo.
 echo [Check] Node.js...
 where node >nul 2>&1
 if %errorlevel% neq 0 (
@@ -26,32 +41,30 @@ if %errorlevel% neq 0 (
 for /f "tokens=*" %%i in ('node -v') do echo   [OK] Node.js %%i
 
 :: ============================================
-:: Check backend dependencies
+:: Check Python dependencies
 :: ============================================
 echo.
-echo [Check] Backend dependencies...
-if not exist "%BACKEND%\node_modules" (
-    echo   [INFO] Installing backend dependencies...
-    echo   [INFO] 这可能需要 1-2 分钟，请耐心等待...
+echo [Check] Python dependencies...
+if not exist "%BACKEND%\requirements.txt" (
+    echo   [ERROR] backend\requirements.txt not found
+    pause
+    exit /b 1
+)
+python -c "import fastapi" 2>nul
+if %errorlevel% neq 0 (
+    echo   [INFO] Installing Python dependencies...
     cd /d "%BACKEND%"
-    call npm install
+    pip install -r requirements.txt
     if %errorlevel% neq 0 (
-        echo   [ERROR] Backend dependency installation failed
-        echo   [ERROR] 请检查网络连接，或手动执行: cd backend ^& npm install
+        echo   [ERROR] Python dependency installation failed
         cd /d "%ROOT%"
         pause
         exit /b 1
     )
-    if not exist "%BACKEND%\node_modules" (
-        echo   [ERROR] npm install 完成但 node_modules 未生成，请检查 npm 版本
-        cd /d "%ROOT%"
-        pause
-        exit /b 1
-    )
-    echo   [OK] Backend dependencies installed
+    echo   [OK] Python dependencies installed
     cd /d "%ROOT%"
 ) else (
-    echo   [OK] Backend dependencies ready
+    echo   [OK] Python dependencies ready
 )
 
 :: ============================================
@@ -59,6 +72,11 @@ if not exist "%BACKEND%\node_modules" (
 :: ============================================
 echo.
 echo [Check] Frontend dependencies...
+if not exist "%FRONTEND%\package.json" (
+    echo   [ERROR] frontend\package.json not found
+    pause
+    exit /b 1
+)
 if not exist "%FRONTEND%\node_modules" (
     echo   [INFO] Installing frontend dependencies...
     cd /d "%FRONTEND%"
@@ -76,7 +94,7 @@ if not exist "%FRONTEND%\node_modules" (
 )
 
 :: ============================================
-:: 0. 检查端口占用
+:: Check port 3001
 :: ============================================
 echo.
 echo [Check] Port 3001...
@@ -91,12 +109,11 @@ if not errorlevel 1 (
 )
 
 :: ============================================
-:: 1. Start backend
+:: 1. Start backend (Python)
 :: ============================================
 echo.
-echo [1/2] Starting backend (port 3001)...
-:: 使用可见窗口，方便查看后端日志；崩溃时窗口保持打开
-start "GameScope-Backend" cmd /k "cd /d %ROOT%backend && node server.js"
+echo [1/2] Starting backend (Python, port 3001)...
+start "GameScope-Backend" cmd /k "cd /d "%ROOT%backend" && python main.py"
 
 :: Wait for backend
 echo   Waiting for backend...
@@ -112,11 +129,26 @@ if %BK_WAIT% LSS 15 goto :wait_bk
 if "%BACKEND_OK%"=="1" (echo   [OK] Backend is running) else (echo   [WARN] Backend may not have started - check the backend window)
 
 :: ============================================
+:: Check port 5173
+:: ============================================
+echo.
+echo [Check] Port 5173...
+netstat -an | find ":5173" | find "LISTENING" >nul 2>&1
+if not errorlevel 1 (
+    echo   [WARN] Port 5173 is already in use, cleaning up...
+    for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5173" ^| findstr "LISTENING" 2^>nul') do (
+        taskkill /PID %%a /F >nul 2>&1
+    )
+    timeout /t 1 /nobreak >nul
+    echo   [OK] Port 5173 cleared
+)
+
+:: ============================================
 :: 2. Start frontend
 :: ============================================
 echo.
 echo [2/2] Starting frontend (port 5173)...
-start "GameScope-Frontend" cmd /k "cd /d %ROOT%frontend && npx vite"
+start "GameScope-Frontend" cmd /k "cd /d "%ROOT%frontend" && npm run dev"
 
 :: Wait for frontend
 echo   Waiting for frontend...
@@ -159,16 +191,16 @@ goto :wait_input
 echo.
 echo Stopping all services...
 
-:: Kill by window title
-taskkill /FI "WINDOWTITLE eq GameScope-Backend*" /F >nul 2>&1
-taskkill /FI "WINDOWTITLE eq GameScope-Frontend*" /F >nul 2>&1
+:: Kill by window title (with process trees)
+taskkill /F /T /FI "WINDOWTITLE eq GameScope-Backend*" >nul 2>&1
+taskkill /F /T /FI "WINDOWTITLE eq GameScope-Frontend*" >nul 2>&1
 
 :: Kill by port (double insurance)
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3001" ^| findstr "LISTENING" 2^>nul') do (
-    taskkill /PID %%a /F >nul 2>&1
+    taskkill /F /T /PID %%a >nul 2>&1
 )
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5173" ^| findstr "LISTENING" 2^>nul') do (
-    taskkill /PID %%a /F >nul 2>&1
+    taskkill /F /T /PID %%a >nul 2>&1
 )
 
 echo All services stopped.

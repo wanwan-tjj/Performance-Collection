@@ -2,18 +2,29 @@
 title GameScope - Stopping...
 
 echo Stopping all services...
-taskkill /FI "WINDOWTITLE eq GameScope-Backend*" /F >nul 2>&1
-taskkill /FI "WINDOWTITLE eq GameScope-Frontend*" /F >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3001" ^| findstr "LISTENING" 2^>nul') do taskkill /PID %%a /F >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5173" ^| findstr "LISTENING" 2^>nul') do taskkill /PID %%a /F >nul 2>&1
-adb kill-server >nul 2>&1
-echo Done.
+echo.
 
-:: 检查后端启动日志
-if exist "%~dp0backend\logs\server.log" (
-    echo.
-    echo Backend startup log (last 5 lines):
-    for /f "usebackq tokens=*" %%i in (`powershell -Command "Get-Content '%~dp0backend\logs\server.log' -Tail 5"`) do echo   %%i
+:: ============================================
+:: 1. Close related cmd windows (backend / frontend / launcher)
+::    /T also kills the child python/node processes
+:: ============================================
+taskkill /F /T /FI "WINDOWTITLE eq GameScope-Backend*" >nul 2>&1
+taskkill /F /T /FI "WINDOWTITLE eq GameScope-Frontend*" >nul 2>&1
+taskkill /F /T /FI "WINDOWTITLE eq GameScope - Starting*" >nul 2>&1
+taskkill /F /T /FI "WINDOWTITLE eq *backend_start.bat*" >nul 2>&1
+taskkill /F /T /FI "WINDOWTITLE eq *frontend_start.bat*" >nul 2>&1
+
+:: ============================================
+:: 2. Kill services by port (double insurance)
+:: ============================================
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3001" ^| findstr "LISTENING" 2^>nul') do (
+    taskkill /F /T /PID %%a >nul 2>&1
+)
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5173" ^| findstr "LISTENING" 2^>nul') do (
+    taskkill /F /T /PID %%a >nul 2>&1
 )
 
-timeout /t 2 /nobreak >nul
+echo.
+echo All services stopped, windows closed.
+timeout /t 1 /nobreak >nul
+exit

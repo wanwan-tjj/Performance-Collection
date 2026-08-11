@@ -1,6 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { Cpu, Gauge, HardDrive, Thermometer, Battery, Wifi, Activity, TrendingUp, TrendingDown, Minus, Zap, Smartphone, AlertTriangle, Monitor, Timer } from 'lucide-react';
-import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import { Cpu, Gauge, HardDrive, Thermometer, Battery, Wifi, Activity, TrendingUp, TrendingDown, Minus, Zap, AlertTriangle, Monitor } from 'lucide-react';
+import { AreaChart, Area, ResponsiveContainer } from 'recharts';
+import { useGameScope } from '../context/GameScopeContext';
+import { useCollection } from '../hooks/useCollection';
+import { useMetricHistory } from '../hooks/useMetricHistory';
+import { formatBatteryStatus } from '../utils/metrics';
 import './Dashboard.css';
 
 function MetricCard({ icon: Icon, label, value, unit, trend, color, subtitle, glowColor }) {
@@ -43,199 +47,68 @@ function MiniChart({ data, dataKey, color, height = 80 }) {
   );
 }
 
-const DURATION_PRESETS = [
-  { label: '无限', value: 0 },
-  { label: '30秒', value: 30 },
-  { label: '1分钟', value: 60 },
-  { label: '3分钟', value: 180 },
-  { label: '5分钟', value: 300 },
-  { label: '10分钟', value: 600 },
-  { label: '30分钟', value: 1800 },
-  { label: '自定义', value: -1 },
-];
-
-export default function Dashboard({ currentData, isCollecting, setIsCollecting, sessionId, setSessionId, deviceInfo, packageName, setPackageName, lastDataTime }) {
-  const [history, setHistory] = useState([]);
-  const [devices, setDevices] = useState([]);
-  const [selectedDevice, setSelectedDevice] = useState('');
-  const [deviceInfoLocal, setDeviceInfoLocal] = useState(null);
-  const [error, setError] = useState('');
-  const [record, setRecord] = useState(false);           // 是否记录数据
-  const [durationPreset, setDurationPreset] = useState(0); // 采集时长预设
-  const [customDuration, setCustomDuration] = useState(''); // 自定义时长(秒)
-  const MAX_HISTORY = 60;
+export default function Dashboard() {
+  const { currentData, deviceInfo, packageName, setPackageName, lastDataTime, platform } = useGameScope();
+  const { isCollecting, sessionId, error, start, stop } = useCollection();
+  const history = useMetricHistory(currentData, 60);
   const initialLoadRef = useRef(true);
   const autoStartTimerRef = useRef(null);
-  const collectedPackageRef = useRef('');  // 追踪当前正在采集的包名
-  const [dataStatus, setDataStatus] = useState('idle'); // 'idle' | 'waiting' | 'flowing' | 'stale'
+  const collectedPackageRef = useRef('');
+  const [dataStatus, setDataStatus] = useState('idle');
 
-  useEffect(() => {
-    loadDevices();
-  }, []);
-
-  // 包名变化时同步到 App 层状态（localStorage 由 App.jsx 统一处理）
-  const handlePackageNameChange = (value) => {
-    setPackageName(value);
-  };
-
-  // 自动控制采集：输入包名→自动开始 / 清空→自动停止 / 改包名→停旧启新
   useEffect(() => {
     if (initialLoadRef.current) {
       initialLoadRef.current = false;
       return;
     }
-    if (autoStartTimerRef.current) {
-      clearTimeout(autoStartTimerRef.current);
-    }
+    clearTimeout(autoStartTimerRef.current);
+    const normalizedPackage = packageName.trim();
 
-    const pkg = packageName.trim();
-
-    // 空包名 → 自动停止
-    if (!pkg && isCollecting) {
-      stopCollection();
+    if (!normalizedPackage && isCollecting) {
+      stop().catch(() => {});
       collectedPackageRef.current = '';
       return;
     }
-
-    // 空包名 → 不启动
-    if (!pkg) return;
-
-    // 正在采集但包名变了 → 停止旧的（停止后 isCollecting 变 false，本 effect 重跑进入下方 auto-start）
-    if (isCollecting && pkg !== collectedPackageRef.current) {
-      stopCollection();
+    if (!normalizedPackage) return;
+    if (isCollecting && normalizedPackage !== collectedPackageRef.current) {
+      stop().catch(() => {});
       collectedPackageRef.current = '';
       return;
     }
-
-    // 未在采集 → 自动开始（防抖 600ms）
     if (!isCollecting) {
       autoStartTimerRef.current = setTimeout(() => {
-        collectedPackageRef.current = pkg;
-        startCollection();
+        collectedPackageRef.current = normalizedPackage;
+        start({ intervalMs: 1000, durationMs: 0, record: false }).catch(() => {});
       }, 600);
     }
+    return () => clearTimeout(autoStartTimerRef.current);
+  }, [isCollecting, packageName, start, stop]);
 
-    return () => {
-      if (autoStartTimerRef.current) {
-        clearTimeout(autoStartTimerRef.current);
-      }
-    };
-  }, [packageName, isCollecting]);
-
-  // 从采集页面或监控页面收到数据时更新历史
-  useEffect(() => {
-    if (currentData) {
-      setHistory(prev => {
-        const next = [...prev, {
-          time: prev.length,
-          fps: currentData.fps?.fps || 0,
-          sysCpu: currentData.cpu?.system || 0,
-          appCpu: currentData.cpu?.app || 0,
-          gpu: currentData.gpu?.usage || 0,
-          memory: currentData.memory?.systemUsage || 0,
-          temperature: currentData.temperature?.cpu || 0,
-          battery: currentData.battery?.level || 0,
-          network: currentData.network?.latency || 0,
-          jankRate: currentData.fps?.jankRate || 0,
-        }];
-        return next.length > MAX_HISTORY ? next.slice(-MAX_HISTORY) : next;
-      });
-    }
-  }, [currentData]);
-
-  // 停止采集时清空历史
-  useEffect(() => {
-    if (!isCollecting) setHistory([]);
-  }, [isCollecting]);
-
-  // 数据流入状态检测（每秒检查一次）
   useEffect(() => {
     if (!isCollecting) {
       setDataStatus('idle');
       return;
     }
     const timer = setInterval(() => {
-      if (!lastDataTime) {
-        setDataStatus('waiting');
-      } else if (Date.now() - lastDataTime > 3000) {
-        setDataStatus('stale');
-      } else {
-        setDataStatus('flowing');
-      }
+      if (!lastDataTime) setDataStatus('waiting');
+      else if (Date.now() - lastDataTime > 5000) setDataStatus('stale');
+      else setDataStatus('flowing');
     }, 1000);
     return () => clearInterval(timer);
   }, [isCollecting, lastDataTime]);
 
-  const loadDevices = async () => {
-    try {
-      const res = await fetch('/api/adb/devices');
-      if (!res.ok) throw new Error('无法获取设备');
-      const data = await res.json();
-      setDevices(data.devices || []);
-      if (data.deviceInfo) setDeviceInfoLocal(data.deviceInfo);
-    } catch (err) {
-      setError(err.message || '无法获取设备列表，请检查后端服务');
-    }
-  };
-
-  const getDurationSeconds = () => {
-    if (durationPreset === -1) return parseInt(customDuration) || 0;
-    return DURATION_PRESETS.find(p => p.value === durationPreset)?.value || 0;
-  };
-
-  const startCollection = async () => {
-    if (!packageName.trim()) {
-      setError('请输入游戏包名');
-      return;
-    }
-    setError('');
-    setHistory([]);
-
-    const dur = getDurationSeconds();
-    const durationMs = dur > 0 ? dur * 1000 : 0;
-
-    try {
-      const res = await fetch('/api/collect/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          packageName: packageName.trim(),
-          deviceId: selectedDevice || undefined,
-          intervalMs: 1000,
-          durationMs,
-          record,
-        }),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || '启动失败');
-      }
-      const data = await res.json();
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
-      if (data.deviceInfo) setDeviceInfoLocal(data.deviceInfo);
-      setSessionId(data.sessionId);
-      setIsCollecting(true);
-    } catch (err) {
-      setError(err.message || '启动采集失败，请检查后端服务');
-    }
-  };
-
-  const stopCollection = async () => {
-    try {
-      await fetch('/api/collect/stop', { method: 'POST' });
-    } catch {}
-    setIsCollecting(false);
-  };
-
-  const showDeviceSelect = devices.length > 1;
   const isActive = isCollecting;
 
   const d = currentData;
   const fps = d?.fps?.fps || 0;
   const fpsColor = fps >= 55 ? '#00ff88' : fps >= 30 ? '#ffcc00' : '#ff4466';
+
+  // 网络延迟：-1 表示不可达，显示为 --
+  const networkLatency = d?.network?.latency;
+  const networkDisplay = networkLatency != null && networkLatency >= 0 ? networkLatency : '--';
+  const networkType = d?.network?.networkType;
+
+  const batteryStatus = formatBatteryStatus(d?.battery?.status);
 
   return (
     <div className="dashboard">
@@ -247,82 +120,16 @@ export default function Dashboard({ currentData, isCollecting, setIsCollecting, 
             <input
               className="cyber-input"
               value={packageName}
-              onChange={e => handlePackageNameChange(e.target.value)}
-              placeholder="例如: com.tencent.tmgp.sgame"
+              onChange={event => setPackageName(event.target.value)}
+              placeholder="请输入游戏包名"
             />
-          </div>
-
-          {showDeviceSelect && (
-            <div className="control-group">
-              <label className="control-label">
-                <Smartphone size={12} /> 目标设备
-              </label>
-              <select
-                className="cyber-input"
-                value={selectedDevice}
-                onChange={e => setSelectedDevice(e.target.value)}
-                disabled={isCollecting}
-              >
-                <option value="">自动选择</option>
-                {devices.map(dev => (
-                  <option key={dev.id} value={dev.id}>
-                    {dev.isWireless ? '无线 ' : 'USB '}{dev.id}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div className="control-group">
-            <label className="control-label">
-              <Timer size={12} /> 采集时长
-            </label>
-            <select
-              className="cyber-input"
-              value={durationPreset}
-              onChange={e => setDurationPreset(Number(e.target.value))}
-              disabled={isCollecting}
-            >
-              {DURATION_PRESETS.map(p => (
-                <option key={p.value} value={p.value}>{p.label}</option>
-              ))}
-            </select>
-          </div>
-
-          {durationPreset === -1 && (
-            <div className="control-group">
-              <label className="control-label">自定义(秒)</label>
-              <input
-                className="cyber-input"
-                type="number"
-                min={1}
-                value={customDuration}
-                onChange={e => setCustomDuration(e.target.value)}
-                placeholder="秒数"
-                disabled={isCollecting}
-                style={{ width: 100 }}
-              />
-            </div>
-          )}
-
-          <div className="control-group">
-            <label className="control-label">记录数据</label>
-            <label className="toggle-switch">
-              <input
-                type="checkbox"
-                checked={record}
-                onChange={e => setRecord(e.target.checked)}
-                disabled={isCollecting}
-              />
-              <span className="toggle-slider" />
-            </label>
           </div>
 
           <div className="control-group control-actions">
             {isCollecting ? (
               <>
                 <span className="monitor-status-active">
-                  <span className="monitor-pulse-inline" /> 采集中
+                  <span className="monitor-pulse-inline" /> 实时显示中
                 </span>
                 {dataStatus !== 'idle' && (
                   <span className={`data-status ${dataStatus}`}>
@@ -333,24 +140,24 @@ export default function Dashboard({ currentData, isCollecting, setIsCollecting, 
                 )}
               </>
             ) : (
-              <span className="monitor-hint">输入包名自动开始采集</span>
+              <span className="monitor-hint">输入包名后自动显示数据</span>
             )}
           </div>
         </div>
 
-        {deviceInfoLocal && (
+        {deviceInfo && (
           <div className="device-info-bar">
             <div className="device-info-item">
               <Monitor size={14} />
-              <span>{deviceInfoLocal.brand} {deviceInfoLocal.model}</span>
+              <span>{deviceInfo.brand ? `${deviceInfo.brand} ` : ''}{deviceInfo.model || deviceInfo.name}</span>
             </div>
             <div className="device-info-item">
-              <span>Android {deviceInfoLocal.androidVersion}</span>
+              <span>{platform === 'ios' ? `iOS ${deviceInfo.iosVersion || ''}` : `Android ${deviceInfo.androidVersion || ''}`}</span>
             </div>
             {isActive && (
               <div className="device-info-item">
                 <div className="monitor-pulse" />
-                <span>采集中 | {history.length} 个数据点</span>
+                <span>实时显示中 | {history.length} 个数据点</span>
               </div>
             )}
           </div>
@@ -398,40 +205,40 @@ export default function Dashboard({ currentData, isCollecting, setIsCollecting, 
           subtitle={d?.fps ? `${d.fps.jankRate}% 卡顿` : ''}
         />
         <MetricCard
-          icon={Monitor} label="全局 CPU" value={d?.cpu?.system ?? '--'} unit="%"
+          icon={Monitor} label="全局 CPU Global CPU" value={d?.cpu?.system ?? '--'} unit="%"
           trend={history.length >= 2 ? (history[history.length-1]?.sysCpu || 0) - (history[history.length-2]?.sysCpu || 0) : 0}
           color="#3b82f6" glowColor="#3b82f6"
         />
         <MetricCard
-          icon={Cpu} label="应用 CPU" value={d?.cpu?.app ?? '--'} unit="%"
+          icon={Cpu} label="应用 CPU App CPU" value={d?.cpu?.app ?? '--'} unit="%"
           trend={history.length >= 2 ? (history[history.length-1]?.appCpu || 0) - (history[history.length-2]?.appCpu || 0) : 0}
           color="#60a5fa" glowColor="#60a5fa"
           subtitle={d?.cpu ? `${d.cpu.coreCount} 核心` : ''}
         />
         <MetricCard
-          icon={Zap} label="GPU 使用率" value={d?.gpu?.usage ?? '--'} unit="%"
+          icon={Zap} label="GPU 使用率 GPU Usage" value={d?.gpu?.usage ?? '--'} unit="%"
           trend={0} color="#8b5cf6" glowColor="#8b5cf6"
           subtitle={d?.gpu?.vendor || ''}
         />
         <MetricCard
-          icon={HardDrive} label="运行内存" value={d?.memory?.systemUsage ?? '--'} unit="%"
+          icon={HardDrive} label="运行内存 Memory" value={d?.memory?.systemUsage ?? '--'} unit="%"
           trend={0} color="#ff8844" glowColor="#ff8844"
           subtitle={d?.memory ? `共 ${d.memory.systemTotal}MB | 进程 ${d.memory.pss}MB` : ''}
         />
         <MetricCard
-          icon={Thermometer} label="温度" value={d?.temperature?.cpu ?? '--'} unit="°C"
+          icon={Thermometer} label="温度 Temperature" value={platform === 'ios' ? 'N/A' : (d?.temperature?.battery ?? '--')} unit="°C"
           trend={0} color="#ff4466" glowColor="#ff4466"
-          subtitle={d?.temperature ? `电池 ${d.temperature.battery}°C` : ''}
+          subtitle={platform === 'ios' ? '不支持' : (d?.temperature ? `电池 ${d.temperature.battery}°C` : '')}
         />
         <MetricCard
-          icon={Battery} label="电量" value={d?.battery?.level ?? '--'} unit="%"
+          icon={Battery} label="电量 Battery" value={platform === 'ios' ? 'N/A' : (d?.battery?.level ?? '--')} unit="%"
           trend={0} color="#ffcc00" glowColor="#ffcc00"
-          subtitle={d?.battery?.status || ''}
+          subtitle={platform === 'ios' ? '不支持' : batteryStatus}
         />
         <MetricCard
-          icon={Wifi} label="网络延迟" value={d?.network?.latency ?? '--'} unit="ms"
+          icon={Wifi} label="网络延迟 Network" value={networkDisplay} unit="ms"
           trend={0} color="#00f0ff" glowColor="#00f0ff"
-          subtitle={d?.network?.networkType || ''}
+          subtitle={networkType || ''}
         />
       </div>
 

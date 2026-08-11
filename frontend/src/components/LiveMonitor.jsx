@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
-import { Play, Square, Cpu, Gauge, Zap, HardDrive, Thermometer, Battery, Wifi, Activity, AlertTriangle, Clock, Monitor, Smartphone, Timer } from 'lucide-react';
+import { Play, Square, AlertTriangle, Clock, Monitor, Timer } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } from 'recharts';
+import { useGameScope } from '../context/GameScopeContext';
+import { useCollection } from '../hooks/useCollection';
+import { useMetricHistory } from '../hooks/useMetricHistory';
 import './LiveMonitor.css';
 
 function HUDDigit({ value, label, unit, color = '#00f0ff', size = 'large' }) {
@@ -16,7 +19,7 @@ function HUDDigit({ value, label, unit, color = '#00f0ff', size = 'large' }) {
   );
 }
 
-function RealtimeChart({ data, dataKey, color, label, unit, height = 160, threshold, thresholdLabel }) {
+function RealtimeChart({ data, dataKey, color, label, unit, height = 160, threshold }) {
   if (!data || data.length === 0) {
     return (
       <div className="realtime-chart glass-panel">
@@ -80,197 +83,104 @@ function formatTime(s) {
   return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
 }
 
-export default function LiveMonitor({ currentData, isCollecting, sessionId, setSessionId, setIsCollecting, setDeviceInfo, socket, packageName, setPackageName, lastDataTime }) {
-  const [intervalMs, setIntervalMs] = useState(1000);
-  const [history, setHistory] = useState([]);
-  const [elapsed, setElapsed] = useState(0);
-  const [error, setError] = useState('');
-  const [devices, setDevices] = useState([]);
-  const [selectedDevice, setSelectedDevice] = useState('');
-  const [deviceInfoLocal, setDeviceInfoLocal] = useState(null);
-  const [durationPreset, setDurationPreset] = useState(0);       // 预设时长索引
-  const [customDuration, setCustomDuration] = useState('');       // 自定义时长(秒)
-  const [remaining, setRemaining] = useState(0);                  // 倒计时
-  const [dataStatus, setDataStatus] = useState('idle');           // 'idle' | 'waiting' | 'flowing' | 'stale'
-  const timerRef = useRef(null);
-  const countdownRef = useRef(null);
-  const MAX_POINTS = 120;
+export default function LiveMonitor() {
+  const { currentData, deviceInfo, packageName, setPackageName, lastDataTime, platform } = useGameScope();
+  const {
+    isCollecting,
+    record: isRecording,
+    intervalMs: restoredInterval,
+    elapsed,
+    remaining,
+    error,
+    start,
+    stop,
+  } = useCollection();
+  const [intervalMs, setIntervalMs] = useState(restoredInterval || 1000);
+  const [durationPreset, setDurationPreset] = useState(0);
+  const [customDuration, setCustomDuration] = useState('');
+  const [dataStatus, setDataStatus] = useState('idle');
+  const initialLoadRef = useRef(true);
+  const autoStartTimerRef = useRef(null);
+  const manualStartRef = useRef(false);
+  const history = useMetricHistory(currentData, 120);
 
-  // 计算实际时长(秒)
+  useEffect(() => {
+    if (restoredInterval) setIntervalMs(restoredInterval);
+  }, [restoredInterval]);
+
   const getDurationSeconds = () => {
-    if (durationPreset === -1) {
-      return parseInt(customDuration) || 0;
-    }
-    return DURATION_PRESETS.find(p => p.value === durationPreset)?.value || 0;
+    if (durationPreset === -1) return parseInt(customDuration) || 0;
+    return DURATION_PRESETS.find(preset => preset.value === durationPreset)?.value || 0;
   };
 
   useEffect(() => {
-    loadDevices();
-    syncCollectionStatus();
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (countdownRef.current) clearInterval(countdownRef.current);
-    };
-  }, []);
-
-  const syncCollectionStatus = async () => {
-    try {
-      const res = await fetch('/api/collect/status');
-      if (!res.ok) return;
-      const data = await res.json();
-      // 恢复采集状态
-      if (data.isCollecting) {
-        setIsCollecting(true);
-        if (data.packageName) {
-          setPackageName(data.packageName);
-        }
-        setIntervalMs(data.intervalMs || 1000);
-      }
-    } catch {}
-  };
-
-  useEffect(() => {
-    if (currentData) {
-      setHistory(prev => {
-        const next = [...prev, {
-          time: prev.length,
-          fps: currentData.fps?.fps || 0,
-          sysCpu: currentData.cpu?.system || 0,
-          appCpu: currentData.cpu?.app || 0,
-          gpu: currentData.gpu?.usage || 0,
-          memory: currentData.memory?.systemUsage || 0,
-          temperature: currentData.temperature?.cpu || 0,
-          battery: currentData.battery?.level || 0,
-          network: currentData.network?.latency || 0,
-          jankRate: currentData.fps?.jankRate || 0,
-          frameTime: currentData.fps?.avgFrameTime || 0,
-        }];
-        return next.length > MAX_POINTS ? next.slice(-MAX_POINTS) : next;
-      });
+    if (initialLoadRef.current) {
+      initialLoadRef.current = false;
+      return;
     }
-  }, [currentData]);
-
-  // 自动停止采集：当用户清空包名时自动停止
-  useEffect(() => {
-    if (!packageName.trim() && isCollecting) {
-      stopCollection();
+    clearTimeout(autoStartTimerRef.current);
+    const normalizedPackage = packageName.trim();
+    if (!normalizedPackage && isCollecting) {
+      stop().catch(() => {});
+      return;
     }
-  }, [packageName, isCollecting]);
+    if (!normalizedPackage) return;
+    if (!manualStartRef.current && !isCollecting) {
+      autoStartTimerRef.current = setTimeout(() => {
+        start({ intervalMs, durationMs: 0, record: false }).catch(() => {});
+      }, 600);
+    }
+    return () => clearTimeout(autoStartTimerRef.current);
+  }, [intervalMs, isCollecting, packageName, start, stop]);
 
-  // 数据流入状态检测（每秒检查一次）
   useEffect(() => {
     if (!isCollecting) {
       setDataStatus('idle');
       return;
     }
     const timer = setInterval(() => {
-      if (!lastDataTime) {
-        setDataStatus('waiting');
-      } else if (Date.now() - lastDataTime > 3000) {
-        setDataStatus('stale');
-      } else {
-        setDataStatus('flowing');
-      }
+      if (!lastDataTime) setDataStatus('waiting');
+      else if (Date.now() - lastDataTime > 5000) setDataStatus('stale');
+      else setDataStatus('flowing');
     }, 1000);
     return () => clearInterval(timer);
   }, [isCollecting, lastDataTime]);
 
-  useEffect(() => {
-    if (isCollecting) {
-      timerRef.current = setInterval(() => setElapsed(e => e + 1), 1000);
-
-      const dur = getDurationSeconds();
-      if (dur > 0) {
-        setRemaining(dur);
-        countdownRef.current = setInterval(() => {
-          setRemaining(r => {
-            if (r <= 1) {
-              clearInterval(countdownRef.current);
-              // 倒计时归零，等待后端停止通知更新状态
-              return 0;
-            }
-            return r - 1;
-          });
-        }, 1000);
-      } else {
-        setRemaining(0);
-      }
-    } else {
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (countdownRef.current) clearInterval(countdownRef.current);
-      setElapsed(0);
-      setRemaining(0);
-    }
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (countdownRef.current) clearInterval(countdownRef.current);
-    };
-  }, [isCollecting]);
-
-  const loadDevices = async () => {
+  const startRecording = async () => {
+    if (manualStartRef.current) return;
+    manualStartRef.current = true;
+    clearTimeout(autoStartTimerRef.current);
     try {
-      const res = await fetch('/api/adb/devices');
-      if (!res.ok) throw new Error('无法获取设备');
-      const data = await res.json();
-      setDevices(data.devices || []);
-      if (data.deviceInfo) setDeviceInfoLocal(data.deviceInfo);
-    } catch (err) {
-      setError(err.message || '无法获取设备列表，请检查后端服务');
-    }
-  };
-
-  const startCollection = async () => {
-    if (!packageName.trim()) {
-      setError('请输入游戏包名');
-      return;
-    }
-    setError('');
-    setHistory([]);
-
-    const dur = getDurationSeconds();
-    const durationMs = dur > 0 ? dur * 1000 : 0;
-
-    try {
-      const res = await fetch('/api/collect/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          packageName: packageName.trim(),
-          deviceId: selectedDevice || undefined,
-          intervalMs,
-          durationMs,
-          record: true,
-        }),
+      const durationSeconds = getDurationSeconds();
+      await start({
+        intervalMs,
+        durationMs: durationSeconds > 0 ? durationSeconds * 1000 : 0,
+        record: true,
       });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || '启动失败');
-      }
-      const data = await res.json();
-      if (data.error) {
-        setError(data.error);
-        return;
-      }
-      setSessionId(data.sessionId);
-      setDeviceInfo(data.deviceInfo);
-      setDeviceInfoLocal(data.deviceInfo);
-      setIsCollecting(true);
-    } catch (err) {
-      setError(err.message || '启动采集失败，请检查后端服务');
+    } catch {
+      // 失败原因已由 useCollection 写入 error，这里仅避免中断
+    } finally {
+      manualStartRef.current = false;
     }
   };
 
-  const stopCollection = async () => {
+  const stopRecording = async () => {
+    if (manualStartRef.current) return;
+    manualStartRef.current = true;
+    clearTimeout(autoStartTimerRef.current);
     try {
-      await fetch('/api/collect/stop', { method: 'POST' });
-    } catch {}
-    setIsCollecting(false);
+      await start({ intervalMs, durationMs: 0, record: false });
+    } catch {
+      // 失败原因已由 useCollection 写入 error，这里仅避免中断
+    } finally {
+      manualStartRef.current = false;
+    }
   };
-
   const d = currentData;
   const fps = d?.fps?.fps || 0;
   const fpsColor = fps >= 55 ? '#00ff88' : fps >= 30 ? '#ffcc00' : '#ff4466';
-  const showDeviceSelect = devices.length > 1;
+  const netLatency = d?.network?.latency;
+  const networkDisplay = netLatency != null && netLatency >= 0 ? netLatency : '--';
 
   return (
     <div className="live-monitor">
@@ -285,7 +195,7 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
               onChange={e => {
                 setPackageName(e.target.value);
               }}
-              placeholder="例如: com.tencent.tmgp.sgame"
+              placeholder={platform === 'ios' ? 'e.g. com.example.app' : 'e.g. com.tencent.tmgp.sgame'}
             />
           </div>
           <div className="control-group">
@@ -294,7 +204,6 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
               className="cyber-input"
               value={intervalMs}
               onChange={e => setIntervalMs(Number(e.target.value))}
-              disabled={isCollecting}
             >
               <option value={500}>500ms - 高频</option>
               <option value={1000}>1000ms - 标准</option>
@@ -303,29 +212,6 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
             </select>
           </div>
 
-          {/* 设备选择 - 多设备时显示 */}
-          {showDeviceSelect && (
-            <div className="control-group">
-              <label className="control-label">
-                <Smartphone size={12} /> 目标设备
-              </label>
-              <select
-                className="cyber-input"
-                value={selectedDevice}
-                onChange={e => setSelectedDevice(e.target.value)}
-                disabled={isCollecting}
-              >
-                <option value="">自动选择</option>
-                {devices.map(dev => (
-                  <option key={dev.id} value={dev.id}>
-                    {dev.isWireless ? '无线 ' : 'USB '}{dev.id}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {/* 时长选择 */}
           <div className="control-group">
             <label className="control-label">
               <Timer size={12} /> 采集时长
@@ -334,7 +220,6 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
               className="cyber-input"
               value={durationPreset}
               onChange={e => setDurationPreset(Number(e.target.value))}
-              disabled={isCollecting}
             >
               {DURATION_PRESETS.map(p => (
                 <option key={p.value} value={p.value}>{p.label}</option>
@@ -352,42 +237,40 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
                 value={customDuration}
                 onChange={e => setCustomDuration(e.target.value)}
                 placeholder="秒数"
-                disabled={isCollecting}
                 style={{ width: 100 }}
               />
             </div>
           )}
 
           <div className="control-group control-actions">
-            {!isCollecting ? (
-              <button className="cyber-button success" onClick={startCollection}>
-                <Play size={16} /> 开始采集
+            {!isRecording ? (
+              <button className="cyber-button success" onClick={startRecording}>
+                <Play size={16} /> 开始记录
               </button>
             ) : (
-              <>
-                <button className="cyber-button danger" onClick={stopCollection}>
-                  <Square size={16} /> 停止采集
-                </button>
-                {dataStatus !== 'idle' && (
-                  <span className={`data-status ${dataStatus}`}>
-                    <span className="data-status-dot" />
-                    {dataStatus === 'flowing' ? '数据收集中' :
-                     dataStatus === 'stale' ? '数据中断' : '等待数据...'}
-                  </span>
-                )}
-              </>
+              <button className="cyber-button danger" onClick={stopRecording}>
+                <Square size={16} /> 停止记录
+              </button>
+            )}
+            {isCollecting && dataStatus !== 'idle' && (
+              <span className={`data-status ${dataStatus}`}>
+                <span className="data-status-dot" />
+                {dataStatus === 'flowing'
+                  ? (isRecording ? '录制中' : '数据收集中')
+                  : dataStatus === 'stale' ? '数据中断' : '等待数据...'}
+              </span>
             )}
           </div>
         </div>
 
-        {deviceInfoLocal && (
+        {deviceInfo && (
           <div className="device-info-bar">
             <div className="device-info-item">
               <Monitor size={14} />
-              <span>{deviceInfoLocal.brand} {deviceInfoLocal.model}</span>
+              <span>{deviceInfo.brand ? `${deviceInfo.brand} ` : ''}{deviceInfo.model || deviceInfo.name}</span>
             </div>
             <div className="device-info-item">
-              <span>Android {deviceInfoLocal.androidVersion}</span>
+              <span>{platform === 'ios' ? `iOS ${deviceInfo.iosVersion || ''}` : `Android ${deviceInfo.androidVersion || ''}`}</span>
             </div>
             {isCollecting && (
               <>
@@ -419,25 +302,25 @@ export default function LiveMonitor({ currentData, isCollecting, sessionId, setS
       {/* HUD 核心指标 */}
       <div className="hud-grid">
         <div className="hud-main glass-panel">
-          <HUDDigit value={fps} label="FPS" unit="帧/秒" color={fpsColor} size="large" />
+          <HUDDigit value={fps} label="FPS 帧率" unit="帧/秒" color={fpsColor} size="large" />
           <div className="hud-sub-items">
-            <HUDDigit value={d?.cpu?.system} label="全局CPU" unit="%" color="#3b82f6" />
-            <HUDDigit value={d?.cpu?.app} label="应用CPU" unit="%" color="#60a5fa" />
+            <HUDDigit value={d?.cpu?.system} label="Global CPU" unit="%" color="#3b82f6" />
+            <HUDDigit value={d?.cpu?.app} label="App CPU" unit="%" color="#60a5fa" />
             <HUDDigit value={d?.gpu?.usage} label="GPU" unit="%" color="#8b5cf6" />
-            <HUDDigit value={d?.memory?.systemUsage} label="MEM" unit="%" color="#ff8844" />
+            <HUDDigit value={d?.memory?.systemUsage} label="Memory" unit="%" color="#ff8844" />
           </div>
         </div>
         <div className="hud-secondary glass-panel">
-          <HUDDigit value={d?.temperature?.cpu} label="温度" unit="°C" color="#ff4466" />
-          <HUDDigit value={d?.battery?.level} label="电量" unit="%" color="#ffcc00" />
-          <HUDDigit value={d?.network?.latency} label="延迟" unit="ms" color="#00f0ff" />
-          <HUDDigit value={d?.fps?.jankRate} label="卡顿率" unit="%" color={d?.fps?.jankRate > 10 ? '#ff4466' : '#00ff88'} />
+          <HUDDigit value={platform === 'ios' ? 'N/A' : (d?.temperature?.battery ?? '--')} label="温度 Temperature" unit="°C" color="#ff4466" />
+          <HUDDigit value={platform === 'ios' ? 'N/A' : (d?.battery?.level ?? '--')} label="电量 Battery" unit="%" color="#ffcc00" />
+          <HUDDigit value={networkDisplay} label="网络延迟 Network" unit={platform === 'ios' ? '' : 'ms'} color="#00f0ff" />
+          <HUDDigit value={d?.fps?.jankRate ?? '--'} label="卡顿率 Jank Rate" unit="%" color={d?.fps?.jankRate > 10 ? '#ff4466' : '#00ff88'} />
         </div>
       </div>
 
       {/* 实时图表 */}
       <div className="live-charts">
-        <RealtimeChart data={history} dataKey="fps" color="#00ff88" label="FPS 帧率" unit="fps" threshold={30} thresholdLabel="30fps" />
+        <RealtimeChart data={history} dataKey="fps" color="#00ff88" label="FPS 帧率" unit="fps" threshold={30} />
         {history.length > 0 ? (
           <div className="realtime-chart glass-panel">
             <div className="realtime-chart-header">

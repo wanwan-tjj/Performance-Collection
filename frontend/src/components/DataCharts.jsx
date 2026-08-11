@@ -1,65 +1,34 @@
-import { useState, useEffect } from 'react';
-import { BarChart3, TrendingUp, AlertCircle } from 'lucide-react';
-import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, Area, ComposedChart } from 'recharts';
+import { BarChart3, AlertCircle } from 'lucide-react';
+import { Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, Area, ComposedChart } from 'recharts';
+import { useSessions } from '../hooks/useSessions';
+import { formatSessionLabel, getMetricValue } from '../utils/metrics';
 import './DataCharts.css';
 
 export default function DataCharts() {
-  const [sessions, setSessions] = useState([]);
-  const [selectedSession, setSelectedSession] = useState('');
-  const [sessionData, setSessionData] = useState([]);
-  const [summary, setSummary] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const {
+    sessions,
+    selectedSession,
+    setSelectedSession,
+    sessionData,
+    summary,
+    loading,
+    error,
+    refresh,
+  } = useSessions({ includeData: true });
 
-  useEffect(() => { loadSessions(); }, []);
-
-  useEffect(() => {
-    if (selectedSession) loadSessionData(selectedSession);
-  }, [selectedSession]);
-
-  const loadSessions = async () => {
-    try {
-      const res = await fetch('/api/sessions');
-      if (!res.ok) throw new Error('加载失败');
-      const data = await res.json();
-      setSessions(data);
-      if (data.length > 0 && !selectedSession) {
-        setSelectedSession(data[data.length - 1].id);
-      }
-    } catch {}
-  };
-
-  const loadSessionData = async (id) => {
-    setLoading(true);
-    try {
-      const [dataRes, summaryRes] = await Promise.all([
-        fetch(`/api/sessions/${id}/data`),
-        fetch(`/api/sessions/${id}/summary`),
-      ]);
-      if (!dataRes.ok || !summaryRes.ok) throw new Error('加载失败');
-      const data = await dataRes.json();
-      const sum = await summaryRes.json();
-      setSessionData(Array.isArray(data) ? data.map((d, i) => ({ ...d, index: i })) : []);
-      setSummary(sum);
-    } catch {}
-    setLoading(false);
-  };
-
-  const formatSessionLabel = (s) => {
-    const d = new Date(s.startTime);
-    return `${s.packageName} - ${d.toLocaleString('zh-CN')} (${s.dataPoints}点)`;
-  };
-
-  const chartData = sessionData.map((d, i) => ({
-    index: i,
-    fps: d.fps?.fps || 0,
-    systemCpu: d.cpu?.system || 0,
-    appCpu: d.cpu?.app || 0,
-    gpu: d.gpu?.usage || 0,
-    memory: d.memory?.pss || 0,
-    temperature: d.temperature?.cpu || 0,
-    battery: d.battery?.level || 0,
-    network: d.network?.latency || 0,
-    jankRate: d.fps?.jankRate || 0,
+  const chartData = sessionData.map((data, index) => ({
+    index,
+    fps: getMetricValue(data, 'fps', sample => sample.fps?.fps),
+    systemCpu: getMetricValue(data, 'cpu', sample => sample.cpu?.system),
+    appCpu: getMetricValue(data, 'cpu', sample => sample.cpu?.app),
+    gpu: getMetricValue(data, 'gpu', sample => sample.gpu?.usage),
+    memory: getMetricValue(data, 'memory', sample => sample.memory?.pss),
+    temperature: getMetricValue(data, 'temperature', sample => sample.temperature?.battery),
+    battery: getMetricValue(data, 'battery', sample => sample.battery?.level),
+    network: data.network?.latency >= 0
+      ? getMetricValue(data, 'network', sample => sample.network?.latency)
+      : null,
+    jankRate: getMetricValue(data, 'fps', sample => sample.fps?.jankRate),
   }));
 
   return (
@@ -79,7 +48,7 @@ export default function DataCharts() {
               <option key={s.id} value={s.id}>{formatSessionLabel(s)}</option>
             ))}
           </select>
-          <button className="cyber-button" onClick={loadSessions}>刷新</button>
+          <button className="cyber-button" onClick={refresh}>刷新</button>
         </div>
       </div>
 
@@ -91,6 +60,7 @@ export default function DataCharts() {
         </div>
       )}
 
+      {error && <div className="error-bar"><AlertCircle size={14} /><span>{error}</span></div>}
       {loading && <div className="loading">加载中...</div>}
 
       {summary && chartData.length > 0 && (

@@ -1,7 +1,37 @@
+# Node.js
 node_modules/
 dist/
 .vite/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Logs & Env
 *.log
+logs/
 .env
+
+# Test artifacts
+frontend/test-results/
+frontend/playwright-report/
+frontend/coverage/
+
+# Tooling / IDE
+.trae/
+.vscode/
+.idea/
+
+# Runtime / downloads
+platform-tools/
+*.zip
+
+# OS
 .DS_Store
 Thumbs.db

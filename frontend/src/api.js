@@ -6,7 +6,9 @@ async function request(url, options = {}) {
   const res = await fetch(`${API_BASE}${url}`, options);
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.error || `请求失败 (${res.status})`);
+    const error = new Error(errData.detail || errData.error || errData.message || `请求失败 (${res.status})`);
+    error.status = res.status;
+    throw error;
   }
   return res;
 }
@@ -17,11 +19,12 @@ export async function apiGet(url) {
 }
 
 export async function apiPost(url, body) {
-  const res = await request(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const options = { method: 'POST' };
+  if (body !== undefined) {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body);
+  }
+  const res = await request(url, options);
   return res.json();
 }
 

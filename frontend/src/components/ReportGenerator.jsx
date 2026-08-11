@@ -1,65 +1,39 @@
-import { useState, useEffect } from 'react';
-import { FileText, Download, FileSpreadsheet, FileDown, AlertCircle, CheckCircle, Clock, Activity, Cpu, HardDrive, Thermometer, Wifi, Zap } from 'lucide-react';
+import { useState } from 'react';
+import { FileText, FileSpreadsheet, FileDown, AlertCircle, Activity, Cpu, HardDrive, Thermometer, Zap } from 'lucide-react';
+import { apiGetBlob } from '../api';
+import { useSessions } from '../hooks/useSessions';
+import { formatSessionLabel } from '../utils/metrics';
 import './ReportGenerator.css';
 
 export default function ReportGenerator() {
-  const [sessions, setSessions] = useState([]);
-  const [selectedSession, setSelectedSession] = useState('');
-  const [summary, setSummary] = useState(null);
+  const {
+    sessions,
+    selectedSession,
+    setSelectedSession,
+    summary,
+    loading,
+    error,
+    refresh,
+  } = useSessions();
   const [exporting, setExporting] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => { loadSessions(); }, []);
-
-  useEffect(() => {
-    if (selectedSession) loadSummary(selectedSession);
-  }, [selectedSession]);
-
-  const loadSessions = async () => {
-    try {
-      const res = await fetch('/api/sessions');
-      if (!res.ok) throw new Error('加载失败');
-      const data = await res.json();
-      setSessions(data);
-      if (data.length > 0 && !selectedSession) {
-        setSelectedSession(data[data.length - 1].id);
-      }
-    } catch {}
-  };
-
-  const loadSummary = async (id) => {
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/sessions/${id}/summary`);
-      if (!res.ok) throw new Error('加载失败');
-      const data = await res.json();
-      setSummary(data);
-    } catch {}
-    setLoading(false);
-  };
+  const [exportError, setExportError] = useState('');
 
   const exportFile = async (format) => {
     if (!selectedSession) return;
     setExporting(format);
+    setExportError('');
     try {
-      const res = await fetch(`/api/sessions/${selectedSession}/export/${format}`);
-      if (!res.ok) throw new Error('导出失败');
-      const blob = await res.blob();
+      const blob = await apiGetBlob(`/api/sessions/${selectedSession}/export/${format}`);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `performance-report-${selectedSession}.${format === 'excel' ? 'xlsx' : 'pdf'}`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch (err) {
-      alert('导出失败，请检查数据是否存在');
+    } catch (requestError) {
+      setExportError(requestError.message || '导出失败，请检查数据是否存在');
     }
     setExporting('');
-  };
-
-  const formatSessionLabel = (s) => {
-    const d = new Date(s.startTime);
-    return `${s.packageName} - ${d.toLocaleString('zh-CN')} (${s.dataPoints}点)`;
   };
 
   const getGrade = (value, thresholds) => {
@@ -85,7 +59,7 @@ export default function ReportGenerator() {
               <option key={s.id} value={s.id}>{formatSessionLabel(s)}</option>
             ))}
           </select>
-          <button className="cyber-button" onClick={loadSessions}>刷新</button>
+          <button className="cyber-button" onClick={refresh}>刷新</button>
         </div>
 
         {selectedSession && (
@@ -110,6 +84,8 @@ export default function ReportGenerator() {
         </div>
       )}
 
+      {error && <div className="error-bar"><AlertCircle size={14} /><span>{error}</span></div>}
+      {exportError && <div className="error-bar"><AlertCircle size={14} /><span>{exportError}</span></div>}
       {loading && <div className="loading">加载中...</div>}
 
       {summary && (
@@ -190,6 +166,41 @@ export default function ReportGenerator() {
           </div>
 
           {/* 详细数据 */}
+          {[
+            ['FPS', summary.fps],
+            ['全局CPU', summary.systemCpu],
+            ['应用CPU', summary.appCpu],
+            ['GPU', summary.gpu],
+            ['内存', summary.memory],
+            ['温度', summary.temperature],
+            ['网络', summary.network],
+          ].some(([, metric]) => metric?.availability !== undefined) && (
+            <div className="detail-table glass-panel">
+              <h3>指标可用率</h3>
+              <table className="perf-table">
+                <thead><tr><th>指标</th><th>可用率</th><th>有效样本</th><th>无效样本</th></tr></thead>
+                <tbody>
+                  {[
+                    ['FPS', summary.fps],
+                    ['全局CPU', summary.systemCpu],
+                    ['应用CPU', summary.appCpu],
+                    ['GPU', summary.gpu],
+                    ['内存', summary.memory],
+                    ['温度', summary.temperature],
+                    ['网络', summary.network],
+                  ].map(([label, metric]) => (
+                    <tr key={label}>
+                      <td>{label}</td>
+                      <td>{metric?.availability ?? '--'}%</td>
+                      <td>{metric?.validSamples ?? '--'}</td>
+                      <td>{metric?.invalidSamples ?? '--'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           <div className="detail-table glass-panel">
             <h3>性能数据详情</h3>
             <table className="perf-table">
@@ -203,6 +214,11 @@ export default function ReportGenerator() {
                 </tr>
               </thead>
               <tbody>
+                {summary.droppedDataPoints > 0 && (
+                  <tr>
+                    <td colSpan={5}>已截断 {summary.droppedDataPoints} 个早期采样点</td>
+                  </tr>
+                )}
                 <tr>
                   <td>FPS</td>
                   <td style={{ color: '#00ff88' }}>{summary.fps.avg} fps</td>
